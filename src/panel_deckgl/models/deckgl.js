@@ -5,6 +5,7 @@ import * as deckGeo from "@deck.gl/geo-layers"
 import * as deckMesh from "@deck.gl/mesh-layers"
 import * as deckExt from "@deck.gl/extensions"
 import {JSONConverter} from "@deck.gl/json"
+import {MapboxOverlay} from "@deck.gl/mapbox"
 import * as carto from "@deck.gl/carto"
 import {registerLoaders} from "@loaders.gl/core"
 import {CSVLoader} from "@loaders.gl/csv"
@@ -13,7 +14,7 @@ import {Tiles3DLoader} from "@loaders.gl/3d-tiles"
 import maplibregl from "maplibre-gl"
 import {makeTooltip} from "./tooltips.js"
 
-const {Deck, WebMercatorViewport, COORDINATE_SYSTEM} = deckCore
+const {Deck, FlyToInterpolator, WebMercatorViewport, COORDINATE_SYSTEM} = deckCore
 
 const WEBGL_UNAVAILABLE = "This browser can't draw this map: WebGL is unavailable"
 const MAPBOX_GL_VERSION = "3.0.1"
@@ -127,6 +128,56 @@ function createConverter() {
   })
 }
 
+const DTYPE_TO_ARRAY = {
+  float32: Float32Array,
+  float64: Float64Array,
+  uint8: Uint8Array,
+  uint8c: Uint8ClampedArray,
+  int8: Int8Array,
+  uint16: Uint16Array,
+  int16: Int16Array,
+  uint32: Uint32Array,
+  int32: Int32Array,
+}
+
+// Return a native TypedArray view (zero-copy when already matching) because
+// BokehJS NDArray subclasses TypedArrays and small columns may arrive as plain
+// JS Arrays, whereas deck.gl/luma.gl 9 require native TypedArrays.
+function toNativeTypedArray(raw, dtype) {
+  const Ctor = (dtype && DTYPE_TO_ARRAY[dtype]) || null
+  if (Ctor && raw instanceof Ctor) {
+    return raw.constructor === Ctor ? raw : new Ctor(raw.buffer, raw.byteOffset, raw.length)
+  }
+  if (Ctor) {
+    return new Ctor(raw)
+  }
+  for (const Typed of Object.values(DTYPE_TO_ARRAY)) {
+    if (raw instanceof Typed) {
+      return raw.constructor === Typed ? raw : new Typed(raw.buffer, raw.byteOffset, raw.length)
+    }
+  }
+  return new Float32Array(raw)
+}
+
+function transformCdsToBinary(cds, spec) {
+  const attributes = {}
+  let length = null
+  for (const [attrName, meta] of Object.entries(spec.attributes || {})) {
+    const {dtype, ...attrProps} = meta
+    const raw = cds.get_array(attrName)
+    const value = toNativeTypedArray(raw, dtype)
+    attributes[attrName] = {...attrProps, value}
+    if (length == null) {
+      if (raw?.shape != null && raw.shape.length > 0) {
+        length = raw.shape[0]
+      } else if (meta.size) {
+        length = Math.floor(value.length / meta.size)
+      }
+    }
+  }
+  return {length: length ?? spec.length ?? 0, attributes}
+}
+
 function transformCdsToRecords(cds) {
   if (!cds) {
     return []
@@ -159,6 +210,36 @@ function transformCdsToRecords(cds) {
     records[i] = item
   }
   return records
+}
+
+function sanitizePickedObject(obj, depth = 0) {
+  if (obj == null || depth > 6) {
+    return null
+  }
+  const kind = typeof obj
+  if (kind === "string" || kind === "boolean") {
+    return obj
+  }
+  if (kind === "number") {
+    return Number.isFinite(obj) ? obj : null
+  }
+  if (ArrayBuffer.isView(obj)) {
+    return Array.from(obj)
+  }
+  if (Array.isArray(obj)) {
+    return obj.map((v) => sanitizePickedObject(v, depth + 1))
+  }
+  if (kind === "object") {
+    const out = {}
+    for (const [key, val] of Object.entries(obj)) {
+      if (key.startsWith("__") || typeof val === "function" || typeof val === "symbol") {
+        continue
+      }
+      out[key] = sanitizePickedObject(val, depth + 1)
+    }
+    return out
+  }
+  return null
 }
 
 let MAPBOX_GL_PROMISE = null
@@ -198,29 +279,121 @@ function mapCamera(viewState) {
   if (viewState?.longitude == null || viewState?.latitude == null) {
     return {}
   }
-  const {longitude, latitude, ...rest} = viewState
-  return {center: [longitude, latitude], ...rest}
+  const {longitude, latitude, zoom, pitch, bearing} = viewState
+  const camera = {center: [longitude, latitude]}
+  if (zoom != null) {
+    camera.zoom = zoom
+  }
+  if (pitch != null) {
+    camera.pitch = pitch
+  }
+  if (bearing != null) {
+    camera.bearing = bearing
+  }
+  return camera
+}
+
+function cleanViewState(viewState) {
+  const out = {}
+  if (!viewState || typeof viewState !== "object") {
+    return out
+  }
+  for (const [k, v] of Object.entries(viewState)) {
+    if (
+      v == null ||
+      k === "nw" ||
+      k === "se" ||
+      k === "width" ||
+      k === "height" ||
+      k === "normalize" ||
+      k.startsWith("transition")
+    ) {
+      continue
+    }
+    out[k] = v
+  }
+  return out
+}
+
+function extractOverlayProps(props, getTooltip) {
+  const overlayProps = {...props, getTooltip}
+  delete overlayProps.initialViewState
+  delete overlayProps.viewState
+  delete overlayProps.views
+  delete overlayProps.controller
+  delete overlayProps.width
+  delete overlayProps.height
+  delete overlayProps.onViewStateChange
+  delete overlayProps.mapStyle
+  delete overlayProps.mapProvider
+  return overlayProps
 }
 
 export function render({model, view, el}) {
   let deck = null
+  let overlay = null
   let map = null
   let jsonConverter = createConverter()
   let connectedSources = []
   let destroyed = false
   let renderGeneration = 0
   let currentMapStyleKey = null
+  let currentViewState = cleanViewState(model._initial_view_state)
+  let syncingViewStateFromClient = false
   let pendingUpdate = false
   let pendingRebuild = false
   let pendingJumpViewState = null
 
   const viewTimeout = model.throttle?.view || 200
-  const viewCb = debounce((event) => onViewStateEvent(event), viewTimeout)
+  const viewCb = debounce((vs) => emitViewState(buildViewStatePayload(vs)), viewTimeout)
 
   const syncViewHandles = () => {
     if (view) {
-      view.deckGL = deck
+      view.deckGL = overlay || deck
       view._map = map
+    }
+  }
+
+  function emitViewState(vs) {
+    syncingViewStateFromClient = true
+    try {
+      model.view_state = vs
+    } finally {
+      syncingViewStateFromClient = false
+    }
+  }
+
+  function buildViewStatePayload(vs) {
+    const out = {...vs}
+    delete out.normalize
+    for (const p in out) {
+      if (p.startsWith("transition")) {
+        delete out[p]
+      }
+    }
+    const width = out.width || el.clientWidth || 600
+    const height = out.height || el.clientHeight || 400
+    if (out.longitude != null && out.latitude != null && out.zoom != null) {
+      const viewport = new WebMercatorViewport({...out, width, height})
+      out.nw = viewport.unproject([0, 0])
+      out.se = viewport.unproject([viewport.width, viewport.height])
+    }
+    return out
+  }
+
+  function mapToViewState(m) {
+    const center = m.getCenter()
+    const bounds = m.getBounds()
+    const nw = bounds.getNorthWest()
+    const se = bounds.getSouthEast()
+    return {
+      longitude: center.lng,
+      latitude: center.lat,
+      zoom: m.getZoom(),
+      pitch: m.getPitch(),
+      bearing: m.getBearing(),
+      nw: [nw.lng, nw.lat],
+      se: [se.lng, se.lat],
     }
   }
 
@@ -234,6 +407,15 @@ export function render({model, view, el}) {
       clickState.layer = event.layer.id
     }
     model.click_state = clickState
+    model.send_msg({
+      type: "click",
+      coordinate: event.coordinate ? Array.from(event.coordinate) : null,
+      index: event.index ?? -1,
+      layer: event.layer?.id ?? null,
+      x: event.x ?? null,
+      y: event.y ?? null,
+      object: sanitizePickedObject(event.object),
+    })
   }
 
   function onHoverEvent(event) {
@@ -249,20 +431,15 @@ export function render({model, view, el}) {
       hoverState.layer = event.layer.id
     }
     model.hover_state = hoverState
-  }
-
-  function onViewStateEvent(event) {
-    const vs = {...event.viewState}
-    delete vs.normalize
-    for (const p in vs) {
-      if (p.startsWith("transition")) {
-        delete vs[p]
-      }
-    }
-    const viewport = new WebMercatorViewport(vs)
-    vs.nw = viewport.unproject([0, 0])
-    vs.se = viewport.unproject([viewport.width, viewport.height])
-    model.view_state = vs
+    model.send_msg({
+      type: "hover",
+      coordinate: Array.from(event.coordinate),
+      index: event.index ?? -1,
+      layer: event.layer?.id ?? null,
+      x: event.x ?? null,
+      y: event.y ?? null,
+      object: sanitizePickedObject(event.object),
+    })
   }
 
   function jumpMap(viewState) {
@@ -275,34 +452,138 @@ export function render({model, view, el}) {
   }
 
   function syncViewState(event) {
+    currentViewState = cleanViewState(event.viewState)
     jumpMap(event.viewState)
-    viewCb(event)
+    viewCb(event.viewState)
+  }
+
+  function applyCamera(target, duration = 0, {emit = true} = {}) {
+    const cleaned = cleanViewState(target)
+    if (cleaned.longitude == null || cleaned.latitude == null) {
+      return
+    }
+    const base = map && overlay ? cleanViewState(mapToViewState(map)) : currentViewState
+    const next = {...base, ...cleaned}
+    currentViewState = next
+
+    if (overlay && map) {
+      const camera = mapCamera(next)
+      if (duration > 0) {
+        map.flyTo({...camera, duration})
+      } else {
+        map.jumpTo(camera)
+        if (emit) {
+          emitViewState(mapToViewState(map))
+        }
+      }
+      return
+    }
+
+    if (deck) {
+      if (duration > 0) {
+        deck.setProps({
+          initialViewState: {
+            ...next,
+            transitionDuration: duration,
+            transitionInterpolator: new FlyToInterpolator(),
+          },
+        })
+      } else {
+        deck.setProps({initialViewState: {...next}})
+        jumpMap(next)
+        if (emit) {
+          emitViewState(buildViewStatePayload(next))
+        }
+      }
+    }
+  }
+
+  function applyFitBounds(bounds, padding = 40, maxZoom = null, duration = 0) {
+    if (!Array.isArray(bounds) || bounds.length !== 2) {
+      return
+    }
+    if (overlay && map) {
+      const opts = {padding, duration}
+      if (maxZoom != null) {
+        opts.maxZoom = maxZoom
+      }
+      map.fitBounds(bounds, opts)
+      if (duration <= 0) {
+        currentViewState = cleanViewState(mapToViewState(map))
+        emitViewState(mapToViewState(map))
+      }
+      return
+    }
+
+    const width = el.clientWidth || 600
+    const height = el.clientHeight || 400
+    const viewport = new WebMercatorViewport({width, height})
+    const opts = {padding}
+    if (maxZoom != null) {
+      opts.maxZoom = maxZoom
+    }
+    const {longitude, latitude, zoom} = viewport.fitBounds(bounds, opts)
+    applyCamera({longitude, latitude, zoom, pitch: 0, bearing: 0}, duration, {emit: true})
   }
 
   function resolveLayers() {
     const sources = model._data_sources || []
-    return (model._layers || []).map((layer) => {
+    const binaryDataByIndex = new Map()
+    const layers = (model._layers || []).map((layer, index) => {
       if (typeof layer.data === "number" && sources[layer.data]) {
         return {...layer, data: transformCdsToRecords(sources[layer.data])}
       }
+      if (
+        layer.data != null &&
+        typeof layer.data === "object" &&
+        layer.data.__panel_deckgl_binary__ &&
+        sources[layer.data.source]
+      ) {
+        // Attach binary {length, attributes} after JSONConverter.convert() because
+        // JSONConverter recursively clones plain data objects and strips TypedArrays.
+        binaryDataByIndex.set(index, transformCdsToBinary(sources[layer.data.source], layer.data))
+        return {...layer, data: []}
+      }
       return {...layer}
     })
+    return {layers, binaryDataByIndex}
   }
 
-  function getData() {
+  function convertSpec() {
     const hoverTimeout = model.throttle?.hover || 100
     const hoverCb = debounce((event) => onHoverEvent(event), hoverTimeout)
-    return {
+    const {layers, binaryDataByIndex} = resolveLayers()
+    const props = jsonConverter.convert({
       ...(model._spec || {}),
-      layers: resolveLayers(),
+      layers,
       initialViewState: model._initial_view_state || {},
       onViewStateChange: (event) => syncViewState(event),
       onClick: (event) => onClickEvent(event),
       onHover: hoverCb,
+    })
+    if (binaryDataByIndex.size > 0 && Array.isArray(props.layers)) {
+      props.layers = props.layers.map((layer, index) => {
+        const binaryData = binaryDataByIndex.get(index)
+        return binaryData != null && typeof layer?.clone === "function"
+          ? layer.clone({data: binaryData})
+          : layer
+      })
     }
+    return props
   }
 
   function dispose() {
+    if (overlay) {
+      try {
+        if (map) {
+          map.removeControl(overlay)
+        }
+        overlay.finalize()
+      } catch {
+        // Ignore teardown errors if the map was already disposed.
+      }
+      overlay = null
+    }
     // finalize() leaves deck.gl's context alive until it is collected, and
     // Chrome evicts the oldest contexts past its limit.
     const gl = deck?.device?.gl
@@ -345,6 +626,34 @@ export function render({model, view, el}) {
     }
   }
 
+  function attachInterleavedOverlay(targetMap, props, getTooltip) {
+    const createdOverlay = new MapboxOverlay({
+      interleaved: true,
+      ...extractOverlayProps(props, getTooltip),
+      onError: (error) => console.error(error),
+    })
+    targetMap.addControl(createdOverlay)
+    const mapMoveCb = debounce(() => {
+      if (destroyed || !map) {
+        return
+      }
+      const vs = mapToViewState(map)
+      currentViewState = cleanViewState(vs)
+      emitViewState(vs)
+    }, viewTimeout)
+    targetMap.on("move", mapMoveCb)
+    targetMap.on("moveend", () => {
+      if (destroyed || !map) {
+        return
+      }
+      const vs = mapToViewState(map)
+      currentViewState = cleanViewState(vs)
+      emitViewState(vs)
+    })
+    overlay = createdOverlay
+    syncViewHandles()
+  }
+
   function buildDeck() {
     renderGeneration += 1
     const gen = renderGeneration
@@ -373,13 +682,15 @@ export function render({model, view, el}) {
       }
     }
 
-    const jsonInput = getData()
-    const props = jsonConverter.convert(jsonInput)
+    const props = convertSpec()
     const getTooltip = makeTooltip(model.tooltips, props.layers)
     const mapStyle = props.mapStyle
     currentMapStyleKey = JSON.stringify(mapStyle ?? null)
+    currentViewState = cleanViewState(props.initialViewState)
     delete props.mapStyle
     delete props.mapProvider
+
+    const useInterleaved = Boolean(model.interleaved) && mapStyle != null
 
     if (mapStyle != null) {
       const mapContainer = document.createElement("div")
@@ -390,28 +701,37 @@ export function render({model, view, el}) {
       container.appendChild(mapContainer)
 
       if (isMapboxStyle(mapStyle)) {
-        loadMapboxGL().then((mapboxgl) => {
-          if (destroyed || gen !== renderGeneration) {
-            return
-          }
-          mapboxgl.accessToken = model.mapbox_api_key || ""
-          try {
-            map = new mapboxgl.Map({
-              container: mapContainer,
-              style: mapStyle,
-              interactive: false,
-              ...mapCamera(props.initialViewState),
-            })
-            syncViewHandles()
-          } catch (err) {
-            if (/webgl/i.test(String(err))) {
-              console.warn(err)
-              renderUnavailable()
-            } else {
-              console.error(err)
+        loadMapboxGL()
+          .then((mapboxgl) => {
+            if (destroyed || gen !== renderGeneration) {
+              return
             }
-          }
-        }).catch((err) => console.error(err))
+            mapboxgl.accessToken = model.mapbox_api_key || ""
+            try {
+              map = new mapboxgl.Map({
+                container: mapContainer,
+                style: mapStyle,
+                interactive: useInterleaved,
+                ...mapCamera(props.initialViewState),
+              })
+              if (useInterleaved) {
+                attachInterleavedOverlay(map, props, getTooltip)
+              } else {
+                syncViewHandles()
+              }
+            } catch (err) {
+              if (/webgl/i.test(String(err))) {
+                console.warn(err)
+                renderUnavailable()
+              } else {
+                console.error(err)
+              }
+            }
+          })
+          .catch((err) => console.error(err))
+        if (useInterleaved) {
+          return
+        }
       } else {
         // Positioned up front rather than on deck.gl's first view state
         // change, which only comes once its WebGL device has initialized.
@@ -419,7 +739,7 @@ export function render({model, view, el}) {
           map = new maplibregl.Map({
             container: mapContainer,
             style: mapStyle,
-            interactive: false,
+            interactive: useInterleaved,
             ...mapCamera(props.initialViewState),
           })
         } catch (err) {
@@ -429,6 +749,10 @@ export function render({model, view, el}) {
             return
           }
           throw err
+        }
+        if (useInterleaved) {
+          attachInterleavedOverlay(map, props, getTooltip)
+          return
         }
       }
       props.controller = props.controller ?? true
@@ -456,22 +780,35 @@ export function render({model, view, el}) {
     syncViewHandles()
   }
 
-  function updateDeck() {
-    if (!deck) {
+  function updateDeck({updateViewState = false} = {}) {
+    if (!deck && !overlay) {
       buildDeck()
       return
     }
-    const results = jsonConverter.convert(getData())
+    const results = convertSpec()
+    const getTooltip = makeTooltip(model.tooltips, results.layers)
     delete results.mapStyle
     delete results.mapProvider
-    deck.setProps(results)
+    if (overlay) {
+      overlay.setProps(extractOverlayProps(results, getTooltip))
+      if (updateViewState && model._initial_view_state) {
+        currentViewState = cleanViewState(model._initial_view_state)
+        jumpMap(model._initial_view_state)
+      }
+      return
+    }
+    if (!updateViewState) {
+      delete results.initialViewState
+    } else if (results.initialViewState) {
+      currentViewState = cleanViewState(results.initialViewState)
+    }
+    deck.setProps({...results, getTooltip})
   }
 
   function resize() {
-    if (deck == null) {
-      return
+    if (deck != null) {
+      deck.redraw(true)
     }
-    deck.redraw(true)
     if (map) {
       map.resize()
     }
@@ -498,11 +835,11 @@ export function render({model, view, el}) {
         return
       }
       const nextMapStyleKey = JSON.stringify(model._spec?.mapStyle ?? null)
-      if (doRebuild || !deck || nextMapStyleKey !== currentMapStyleKey) {
+      if (doRebuild || (!deck && !overlay) || nextMapStyleKey !== currentMapStyleKey) {
         buildDeck()
       } else {
-        updateDeck()
-        if (jumpVs != null) {
+        updateDeck({updateViewState: jumpVs != null})
+        if (jumpVs != null && !overlay) {
           jumpMap(jumpVs)
         }
       }
@@ -511,17 +848,29 @@ export function render({model, view, el}) {
 
   const onSourceChange = () => scheduleUpdate()
 
+  function disconnectSource(cds) {
+    cds.properties.data.change.disconnect(onSourceChange)
+    cds.streaming.disconnect(onSourceChange)
+    cds.patching.disconnect(onSourceChange)
+  }
+
+  function connectSource(cds) {
+    cds.properties.data.change.connect(onSourceChange)
+    cds.streaming.connect(onSourceChange)
+    cds.patching.connect(onSourceChange)
+  }
+
   function connectSources(triggerUpdate = false) {
     const sources = model._data_sources || []
     for (const cds of connectedSources) {
       if (!sources.includes(cds)) {
-        cds.properties.data.change.disconnect(onSourceChange)
+        disconnectSource(cds)
       }
     }
     connectedSources = connectedSources.filter((cds) => sources.includes(cds))
     for (const cds of sources) {
       if (!connectedSources.includes(cds)) {
-        cds.properties.data.change.connect(onSourceChange)
+        connectSource(cds)
         connectedSources.push(cds)
       }
     }
@@ -533,18 +882,36 @@ export function render({model, view, el}) {
   connectSources(false)
   buildDeck()
 
-  model.on(["mapbox_api_key", "tooltips", "configuration"], () => scheduleUpdate({rebuild: true}))
+  model.on(["mapbox_api_key", "tooltips", "configuration", "interleaved"], () =>
+    scheduleUpdate({rebuild: true})
+  )
   model.on("_spec", () => scheduleUpdate())
   model.on("_initial_view_state", () => scheduleUpdate({jumpViewState: model._initial_view_state}))
   model.on("_layers", () => scheduleUpdate())
   model.on("_data_sources", () => connectSources(true))
+  model.on("view_state", () => {
+    if (syncingViewStateFromClient) {
+      return
+    }
+    applyCamera(model.view_state, 0, {emit: false})
+  })
+  model.on("msg:custom", (msg) => {
+    if (!msg || typeof msg !== "object") {
+      return
+    }
+    if (msg.type === "fly_to") {
+      applyCamera(msg.view_state, msg.duration ?? 1000, {emit: true})
+    } else if (msg.type === "fit_bounds") {
+      applyFitBounds(msg.bounds, msg.padding ?? 40, msg.max_zoom ?? null, msg.duration ?? 0)
+    }
+  })
   model.on("after_layout", () => resize())
   model.on("resize", () => resize())
 
   model.on("remove", () => {
     destroyed = true
     for (const cds of connectedSources) {
-      cds.properties.data.change.disconnect(onSourceChange)
+      disconnectSource(cds)
     }
     connectedSources = []
     dispose()

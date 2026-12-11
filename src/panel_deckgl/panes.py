@@ -3,12 +3,17 @@ DeckGL pane built on Panel's JSComponent, deck.gl 9, and MapLibre GL 5.
 """
 from __future__ import annotations
 
+import copy
+import datetime as dt
 import hashlib
 import json
+import math
 import os
 import sys
 import typing as t
 from collections import defaultdict
+from collections.abc import Callable, Mapping, Sequence
+from functools import partial
 from pathlib import Path
 
 import bokeh.core.properties as bp
@@ -19,16 +24,16 @@ from bokeh.embed.bundle import extension_dirs
 from bokeh.models import ColumnDataSource
 from panel.config import config
 from panel.custom import JSComponent
-from panel.io.document import hold
-from panel.io.state import state
+from panel.io.document import hold, unlocked
+from panel.io.notebook import push
+from panel.io.state import set_curdoc, state
 from panel.pane.base import Pane
-from panel.util import classproperty, is_dataframe
+from panel.util import classproperty
+from panel.util.dataframe import is_dataframe, is_indexless, to_column_data
 
 from .__version import __version__
 
 if t.TYPE_CHECKING:
-    from collections.abc import Mapping
-
     from bokeh.document import Document
     from bokeh.model import Model
 
@@ -45,11 +50,90 @@ extension_dirs["panel-deckgl"] = DIST_PATH
 _STRETCH_WIDTH = ("stretch_width", "stretch_both", "scale_width", "scale_both")
 _STRETCH_HEIGHT = ("stretch_height", "stretch_both", "scale_height", "scale_both")
 
+_OSM_RASTER_STYLE: dict[str, t.Any] = {
+    "version": 8,
+    "sources": {
+        "osm": {
+            "type": "raster",
+            "tiles": ["https://tile.openstreetmap.org/{z}/{x}/{y}.png"],
+            "tileSize": 256,
+            "attribution": "&copy; OpenStreetMap Contributors",
+            "maxzoom": 19,
+        }
+    },
+    "layers": [
+        {
+            "id": "osm",
+            "type": "raster",
+            "source": "osm",
+        }
+    ],
+}
+
+_BLANK_STYLE: dict[str, t.Any] = {
+    "version": 8,
+    "sources": {},
+    "layers": [],
+}
+
+BASEMAPS: dict[str, str | dict[str, t.Any]] = {
+    "carto-positron": "https://basemaps.cartocdn.com/gl/positron-gl-style/style.json",
+    "carto-dark-matter": "https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json",
+    "carto-voyager": "https://basemaps.cartocdn.com/gl/voyager-gl-style/style.json",
+    "carto-positron-nolabels": "https://basemaps.cartocdn.com/gl/positron-nolabels-gl-style/style.json",
+    "carto-dark-matter-nolabels": "https://basemaps.cartocdn.com/gl/dark-matter-nolabels-gl-style/style.json",
+    "carto-voyager-nolabels": "https://basemaps.cartocdn.com/gl/voyager-nolabels-gl-style/style.json",
+    "openfreemap-liberty": "https://tiles.openfreemap.org/styles/liberty",
+    "openfreemap-bright": "https://tiles.openfreemap.org/styles/bright",
+    "openfreemap-positron": "https://tiles.openfreemap.org/styles/positron",
+    "osm": _OSM_RASTER_STYLE,
+    "blank": _BLANK_STYLE,
+}
+
+
+class DeckGLPickEvent:
+    """Base event emitted for DeckGL pointer interactions."""
+
+    event_name: str = "deckgl-pick"
+
+    def __init__(
+        self,
+        coordinate: list[float] | None = None,
+        index: int = -1,
+        layer: str | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        object: t.Any = None,
+    ) -> None:
+        self.coordinate = coordinate
+        self.lng_lat = coordinate
+        self.index = index
+        self.layer = layer
+        self.x = x
+        self.y = y
+        self.object = object
+
+    def __repr__(self) -> str:
+        return (
+            f"{type(self).__name__}(coordinate={self.coordinate!r}, index={self.index!r}, "
+            f"layer={self.layer!r}, x={self.x!r}, y={self.y!r}, object={self.object!r})"
+        )
+
+
+class DeckGLClickEvent(DeckGLPickEvent):
+    """Event emitted when the user clicks on a DeckGL plot."""
+
+    event_name = "deckgl-click"
+
+
+class DeckGLHoverEvent(DeckGLPickEvent):
+    """Event emitted when the user hovers over a DeckGL plot."""
+
+    event_name = "deckgl-hover"
+
 
 def lower_camel_case_keys(attrs: dict[str, t.Any]) -> None:
-    """
-    Convert all snake_case keys in a dictionary to lowerCamelCase in place.
-    """
+    """Convert all snake_case keys in a dictionary to lowerCamelCase in place."""
     for snake_key in list(attrs.keys()):
         if "_" not in snake_key:
             continue
@@ -58,9 +142,7 @@ def lower_camel_case_keys(attrs: dict[str, t.Any]) -> None:
 
 
 def to_camel_case(snake_case: str) -> str:
-    """
-    Convert a snake_case string to CamelCase.
-    """
+    """Convert a snake_case string to CamelCase."""
     output_str = ""
     should_upper_case = False
     for c in snake_case:
@@ -91,6 +173,109 @@ def recurse_data(data: t.Any) -> t.Any:
     return data
 
 
+def _resolve_map_style(style: str | dict[str, t.Any] | None) -> str | dict[str, t.Any] | None:
+    if isinstance(style, str) and style in BASEMAPS:
+        resolved = BASEMAPS[style]
+        return copy.deepcopy(resolved) if isinstance(resolved, dict) else resolved
+    if isinstance(style, dict):
+        return copy.deepcopy(style)
+    return style
+
+
+def _sanitize_json_value(value: t.Any) -> t.Any:
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        return None if (math.isnan(value) or math.isinf(value)) else value
+    if isinstance(value, np.bool_):
+        return bool(value)
+    if isinstance(value, np.integer):
+        return int(value)
+    if isinstance(value, np.floating):
+        fval = float(value)
+        return None if (math.isnan(fval) or math.isinf(fval)) else fval
+    if isinstance(value, np.ndarray):
+        return [_sanitize_json_value(v) for v in value.tolist()]
+    if isinstance(value, (dt.datetime, dt.date)):
+        return value.isoformat()
+    if isinstance(value, Mapping):
+        return {str(k): _sanitize_json_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json_value(v) for v in value]
+    return str(value)
+
+
+def _is_geo_interface(obj: t.Any) -> bool:
+    return not isinstance(obj, (dict, list, tuple, str, bytes)) and hasattr(obj, "__geo_interface__")
+
+
+def _geo_to_geojson(obj: t.Any) -> dict[str, t.Any]:
+    return t.cast("dict[str, t.Any]", _sanitize_json_value(obj.__geo_interface__))
+
+
+def _is_binary_data(obj: t.Any) -> bool:
+    return isinstance(obj, dict) and isinstance(obj.get("attributes"), dict)
+
+
+def _process_binary_data(data: dict[str, t.Any]) -> tuple[dict[str, np.ndarray], dict[str, t.Any]]:
+    raw_length = data.get("length")
+    length: int | None = int(raw_length) if raw_length is not None else None
+    columns: dict[str, np.ndarray] = {}
+    attr_meta: dict[str, dict[str, t.Any]] = {}
+
+    for attr_name, spec in data["attributes"].items():
+        if isinstance(spec, dict):
+            arr = np.ascontiguousarray(spec["value"])
+            size = spec.get("size")
+            extra = {k: v for k, v in spec.items() if k not in ("value", "size")}
+        else:
+            arr = np.ascontiguousarray(spec)
+            size = None
+            extra = {}
+
+        if arr.ndim == 2:
+            if size is None:
+                size = int(arr.shape[1])
+            if length is None:
+                length = int(arr.shape[0])
+        elif arr.ndim == 1:
+            if size is None:
+                size = 1
+            if length is None:
+                length = int(arr.shape[0] // int(size))
+            if int(size) > 1 and arr.size == length * int(size):
+                arr = arr.reshape(length, int(size))
+        else:
+            raise ValueError(
+                f"Binary attribute {attr_name!r} must be a 1D or 2D array, got {arr.ndim}D."
+            )
+
+        columns[str(attr_name)] = arr
+        attr_meta[str(attr_name)] = {"size": int(size), "dtype": arr.dtype.name, **extra}
+
+    return columns, {
+        "__panel_deckgl_binary__": True,
+        "length": int(length or 0),
+        "attributes": attr_meta,
+    }
+
+
+def _normalize_bounds(
+    bounds: Sequence[Sequence[float]] | Sequence[float],
+) -> list[list[float]]:
+    if len(bounds) == 4 and all(isinstance(v, (int, float, np.number)) for v in bounds):
+        b = [float(t.cast("float", v)) for v in bounds]
+        return [[b[0], b[1]], [b[2], b[3]]]
+    if len(bounds) == 2:
+        sw = t.cast("Sequence[float]", bounds[0])
+        ne = t.cast("Sequence[float]", bounds[1])
+        if len(sw) == 2 and len(ne) == 2:
+            return [[float(sw[0]), float(sw[1])], [float(ne[0]), float(ne[1])]]
+    raise ValueError(
+        "bounds must be [[min_lng, min_lat], [max_lng, max_lat]] or [min_lng, min_lat, max_lng, max_lat]."
+    )
+
+
 class DeckGL(JSComponent, Pane):
     """
     The `DeckGL` pane renders Deck.gl JSON specifications as well as
@@ -106,6 +291,14 @@ class DeckGL(JSComponent, Pane):
     mapbox_api_key = param.String(default=None, doc="""
         The MapBox API key if not supplied by a PyDeck object.""")
 
+    map_style = param.ClassSelector(default=None, class_=(str, dict), doc="""
+        Basemap style preset name (see `BASEMAPS`), MapLibre/Mapbox style URL,
+        or inline MapLibre style JSON dict. Overrides `mapStyle` in `object`.""")
+
+    interleaved = param.Boolean(default=False, doc="""
+        Render deck.gl layers inside the MapLibre GL WebGL context using
+        MapboxOverlay so layers can interleave with basemap layers via `beforeId`.""")
+
     tooltips = param.ClassSelector(default=True, class_=(bool, dict), doc="""
         Whether to enable tooltips or a dict specifying tooltip formatting.""")
 
@@ -119,7 +312,9 @@ class DeckGL(JSComponent, Pane):
         The current hover state of the DeckGL plot.""")
 
     view_state = param.Dict(default={}, doc="""
-        The current view state of the DeckGL plot.""")
+        The current view state of the DeckGL plot. Assigning a dict with
+        `longitude`, `latitude`, and optionally `zoom`, `pitch`, `bearing`
+        moves the camera.""")
 
     throttle = param.Dict(default={"view": 200, "hover": 200}, doc="""
         Throttling timeout (in milliseconds) for view state and hover
@@ -162,9 +357,10 @@ class DeckGL(JSComponent, Pane):
 
     _rename: t.ClassVar[Mapping[str, str | None]] = {
         "object": None,
+        "map_style": None,
     }
 
-    _rerender_params: t.ClassVar[list[str]] = ["object"]
+    _rerender_params: t.ClassVar[list[str]] = ["object", "map_style"]
 
     _pydeck_encoders_are_added: t.ClassVar[bool] = False
 
@@ -173,7 +369,15 @@ class DeckGL(JSComponent, Pane):
     priority: t.ClassVar[float | bool | None] = None
 
     def __init__(self, object: t.Any = None, **params: t.Any) -> None:
+        click_handler = params.pop("on_click", None)
+        hover_handler = params.pop("on_hover", None)
+        self._on_click_callbacks: list[Callable[[DeckGLClickEvent], None]] = []
+        self._on_hover_callbacks: list[Callable[[DeckGLHoverEvent], None]] = []
         super().__init__(object=object, **params)
+        if click_handler is not None:
+            self.on_click(click_handler)
+        if hover_handler is not None:
+            self.on_hover(hover_handler)
 
     @classmethod
     def _esm_path(cls, compiled: bool | t.Literal["compiling"] = True) -> os.PathLike | None:
@@ -200,7 +404,7 @@ class DeckGL(JSComponent, Pane):
 
     @property
     def _synced_params(self) -> list[str]:
-        ignored = ["name", "default_layout", "loading", "background", "object"]
+        ignored = ["name", "default_layout", "loading", "background", "object", "map_style"]
         return [p for p in self.param if p not in ignored]
 
     @property
@@ -237,19 +441,34 @@ class DeckGL(JSComponent, Pane):
 
     @classmethod
     def _to_array(cls, vals: list[t.Any]) -> np.ndarray:
-        # np.asarray merges equal-length nested sequences (e.g. paths) into
-        # one dense array and raises for ragged ones, losing the per-row structure.
-        if any(
-            isinstance(v, (list, tuple, np.ndarray))
-            and len(v)
-            and isinstance(v[0], (list, tuple, np.ndarray))
-            for v in vals
-        ):
+        # Preserve per-row sequence structure (coordinates, colors, paths) as a 1D
+        # object array so equal-length or ragged rows do not merge into 2D/3D arrays
+        # that Bokeh's ColumnDataSource.stream() would flatten.
+        if any(isinstance(v, (list, tuple, np.ndarray)) for v in vals):
             array = np.empty(len(vals), dtype=object)
             for i, v in enumerate(vals):
                 array[i] = v
             return array
         return np.asarray(vals)
+
+    @staticmethod
+    def _columns_equal(left: t.Any, right: t.Any) -> bool:
+        try:
+            return bool(np.array_equal(left, right))
+        except ValueError:
+            if len(left) != len(right):
+                return False
+            return all(bool(np.array_equal(a, b)) for a, b in zip(left, right))
+
+    @classmethod
+    def _dataframe_to_column_data(cls, df: t.Any) -> dict[str, np.ndarray]:
+        if is_indexless(df):
+            raw = to_column_data(df)
+            return {
+                str(col): cls._to_array(arr.tolist()) if arr.dtype == object else arr
+                for col, arr in raw.items()
+            }
+        return t.cast("dict[str, np.ndarray]", ColumnDataSource.from_df(df))
 
     @classmethod
     def _update_sources(cls, json_data: dict[str, t.Any], sources: list[ColumnDataSource]) -> None:
@@ -260,40 +479,55 @@ class DeckGL(JSComponent, Pane):
             key = tuple(sorted(str(k) for k in source.data.keys()))
             source_columns[key].append((i, source))
 
-        unprocessed: list[tuple[dict[str, t.Any], dict[str, t.Any]]] = []
+        unprocessed: list[tuple[dict[str, t.Any], dict[str, np.ndarray], dict[str, t.Any] | None]] = []
         unused = list(sources)
         for layer in layers:
             data = layer.get("data")
-            if is_dataframe(data):
-                data = ColumnDataSource.from_df(data)
+            binary_meta: dict[str, t.Any] | None = None
+            if _is_geo_interface(data):
+                layer["data"] = _geo_to_geojson(data)
+                continue
+            elif _is_binary_data(data):
+                columns, binary_meta = _process_binary_data(data)
+            elif is_dataframe(data):
+                columns = cls._dataframe_to_column_data(data)
             elif isinstance(data, list) and data and isinstance(data[0], dict):
-                data = cls._process_data(data)
+                columns = cls._process_data(data)
             else:
                 continue
 
-            key = tuple(sorted(str(k) for k in data.keys()))
+            key = tuple(sorted(str(k) for k in columns.keys()))
             existing = source_columns.get(key)
             if existing:
                 index, cds = existing.pop(0)
-                layer["data"] = index
+                if binary_meta is not None:
+                    binary_meta["source"] = index
+                    layer["data"] = binary_meta
+                else:
+                    layer["data"] = index
                 updates = {}
-                for col, values in data.items():
-                    if not np.array_equal(data[col], cds.data[col]):
+                for col, values in columns.items():
+                    if not cls._columns_equal(columns[col], cds.data[col]):
                         updates[col] = values
                 if updates:
                     cds.data.update(updates)
                 unused.remove(cds)
             else:
-                unprocessed.append((layer, data))
+                unprocessed.append((layer, columns, binary_meta))
 
-        for layer, data in unprocessed:
+        for layer, columns, binary_meta in unprocessed:
             if unused:
                 cds = unused.pop()
-                cds.data = data
+                cds.data = columns
             else:
-                cds = ColumnDataSource(data)
+                cds = ColumnDataSource(columns)
                 sources.append(cds)
-            layer["data"] = sources.index(cds)
+            idx = sources.index(cds)
+            if binary_meta is not None:
+                binary_meta["source"] = idx
+                layer["data"] = binary_meta
+            else:
+                layer["data"] = idx
 
     @classmethod
     def _add_pydeck_encoders(cls) -> None:
@@ -369,6 +603,11 @@ class DeckGL(JSComponent, Pane):
             if view.get("height", False) is None:
                 view.pop("height")
 
+        if self.map_style is not None:
+            data["mapStyle"] = _resolve_map_style(self.map_style)
+        elif "mapStyle" in data:
+            data["mapStyle"] = _resolve_map_style(data["mapStyle"])
+
         return {
             "data": data,
             "tooltip": tooltip,
@@ -384,6 +623,8 @@ class DeckGL(JSComponent, Pane):
         self._update_sources(spec, sources)
         layers = spec.pop("layers", [])
         initial_view_state = spec.pop("initialViewState", {})
+        if not initial_view_state and self.view_state:
+            initial_view_state = dict(self.view_state)
 
         data_model = props["data"]
         data_model._spec = spec
@@ -427,6 +668,221 @@ class DeckGL(JSComponent, Pane):
                 data_model.update(**updates)
         else:
             data_model.update(**updates)
+
+    def _handle_msg(self, data: t.Any) -> None:
+        if not isinstance(data, dict):
+            return
+        msg_type = data.get("type")
+        if msg_type == "click":
+            event = DeckGLClickEvent(
+                coordinate=data.get("coordinate"),
+                index=data.get("index", -1),
+                layer=data.get("layer"),
+                x=data.get("x"),
+                y=data.get("y"),
+                object=data.get("object"),
+            )
+            for click_cb in list(self._on_click_callbacks):
+                state.execute(partial(click_cb, event), schedule=False)
+        elif msg_type == "hover":
+            hover_event = DeckGLHoverEvent(
+                coordinate=data.get("coordinate"),
+                index=data.get("index", -1),
+                layer=data.get("layer"),
+                x=data.get("x"),
+                y=data.get("y"),
+                object=data.get("object"),
+            )
+            for hover_cb in list(self._on_hover_callbacks):
+                state.execute(partial(hover_cb, hover_event), schedule=False)
+
+    def on_click(self, callback: Callable[[DeckGLClickEvent], None]) -> None:
+        """
+        Register a callback invoked when the user clicks on the map.
+
+        The callback receives a `DeckGLClickEvent` with `coordinate`, `lng_lat`,
+        `index`, `layer`, `x`, `y`, and `object`.
+        """
+        self._on_click_callbacks.append(callback)
+
+    def on_hover(self, callback: Callable[[DeckGLHoverEvent], None]) -> None:
+        """
+        Register a callback invoked when the user hovers over the map.
+
+        The callback receives a `DeckGLHoverEvent` with `coordinate`, `lng_lat`,
+        `index`, `layer`, `x`, `y`, and `object`.
+        """
+        self._on_hover_callbacks.append(callback)
+
+    def fly_to(
+        self,
+        longitude: float,
+        latitude: float,
+        zoom: float | None = None,
+        pitch: float | None = None,
+        bearing: float | None = None,
+        duration: int = 1000,
+        **kwargs: t.Any,
+    ) -> None:
+        """
+        Smoothly animate the camera to a target longitude, latitude, and optional
+        zoom, pitch, and bearing.
+        """
+        target: dict[str, t.Any] = {
+            "longitude": float(longitude),
+            "latitude": float(latitude),
+            **kwargs,
+        }
+        if zoom is not None:
+            target["zoom"] = float(zoom)
+        if pitch is not None:
+            target["pitch"] = float(pitch)
+        if bearing is not None:
+            target["bearing"] = float(bearing)
+        self._send_msg({"type": "fly_to", "view_state": target, "duration": int(duration)})
+
+    def fit_bounds(
+        self,
+        bounds: Sequence[Sequence[float]] | Sequence[float],
+        padding: int | dict[str, int] = 40,
+        max_zoom: float | None = None,
+        duration: int = 0,
+    ) -> None:
+        """
+        Fit the camera to geographic bounds given as
+        `[[min_lng, min_lat], [max_lng, max_lat]]` or `[min_lng, min_lat, max_lng, max_lat]`.
+        """
+        normalized = _normalize_bounds(bounds)
+        self._send_msg(
+            {
+                "type": "fit_bounds",
+                "bounds": normalized,
+                "padding": padding,
+                "max_zoom": float(max_zoom) if max_zoom is not None else None,
+                "duration": int(duration),
+            }
+        )
+
+    @staticmethod
+    def _resolve_layer_source(model: Model, layer: int | str) -> ColumnDataSource:
+        data_model = model.data  # type: ignore[attr-defined]
+        layers = data_model._layers
+        sources = data_model._data_sources
+        if isinstance(layer, str):
+            target = next((item for item in layers if item.get("id") == layer), None)
+            if target is None:
+                raise KeyError(f"No DeckGL layer found with id {layer!r}.")
+        else:
+            target = layers[layer]
+        data_ref = target.get("data")
+        if isinstance(data_ref, int):
+            return sources[data_ref]
+        if isinstance(data_ref, dict) and data_ref.get("__panel_deckgl_binary__"):
+            return sources[data_ref["source"]]
+        raise ValueError("Target layer does not use a ColumnDataSource and cannot be streamed or patched.")
+
+    @classmethod
+    def _coerce_stream_data(
+        cls,
+        new_data: t.Any,
+        existing_data: Mapping[str, t.Any],
+    ) -> dict[str, t.Any]:
+        if is_dataframe(new_data):
+            stream_dict: dict[str, t.Any] = cls._dataframe_to_column_data(new_data)
+        elif isinstance(new_data, list):
+            if not new_data:
+                return {}
+            if not isinstance(new_data[0], dict):
+                raise ValueError("List data passed to stream() must contain row dicts.")
+            stream_dict = cls._process_data(new_data)
+        elif isinstance(new_data, Mapping):
+            stream_dict = {}
+            for k, v in new_data.items():
+                if isinstance(v, np.ndarray):
+                    stream_dict[str(k)] = v
+                elif isinstance(v, (list, tuple)):
+                    stream_dict[str(k)] = cls._to_array(list(v))
+                else:
+                    stream_dict[str(k)] = cls._to_array([v])
+        else:
+            raise ValueError(
+                f"Unsupported data type {type(new_data).__name__} for stream(); "
+                "expected a dict, list of dicts, or DataFrame."
+            )
+
+        existing_keys = set(existing_data.keys())
+        if "index" in existing_keys and "index" not in stream_dict:
+            first_col = next(iter(stream_dict.values()))
+            n_new = len(first_col)
+            first_existing = next(iter(existing_data.values()))
+            cur_len = len(first_existing)
+            stream_dict["index"] = np.arange(cur_len, cur_len + n_new)
+        elif "index" not in existing_keys and "index" in stream_dict:
+            stream_dict = {k: v for k, v in stream_dict.items() if k != "index"}
+        return stream_dict
+
+    def _apply_to_models(self, fn: Callable[[Model], None]) -> None:
+        for ref, (model, _) in self._models.copy().items():
+            if ref in state._views:
+                _, root, doc, comm = state._views[ref]
+                if comm or state._unblocked(doc) or not doc.session_context:
+                    with unlocked():
+                        fn(model)
+                    if comm and "embedded" not in root.tags:
+                        push(doc, comm)
+                else:
+                    with set_curdoc(doc):
+                        state.execute(partial(fn, model), schedule=True)
+            else:
+                fn(model)
+
+    def stream(
+        self,
+        new_data: t.Any,
+        layer: int | str = 0,
+        rollover: int | None = None,
+    ) -> None:
+        """
+        Incrementally append rows to a layer's `ColumnDataSource`.
+
+        Parameters
+        ----------
+        new_data: dict, list of dicts, or DataFrame
+            New rows to append to the layer.
+        layer: int or str, default=0
+            Layer index or layer `id` to stream into.
+        rollover: int or None, default=None
+            Optional maximum number of rows to retain.
+        """
+        def _do_stream(model: Model) -> None:
+            cds = self._resolve_layer_source(model, layer)
+            stream_dict = self._coerce_stream_data(new_data, cds.data)
+            if stream_dict:
+                cds.stream(stream_dict, rollover=rollover)
+
+        self._apply_to_models(_do_stream)
+
+    def patch(
+        self,
+        patch_value: dict[str, list[tuple[int | slice, t.Any]]],
+        layer: int | str = 0,
+    ) -> None:
+        """
+        Incrementally patch values in a layer's `ColumnDataSource`.
+
+        Parameters
+        ----------
+        patch_value: dict
+            Mapping of column names to lists of `(index_or_slice, value)` tuples,
+            matching `ColumnDataSource.patch`.
+        layer: int or str, default=0
+            Layer index or layer `id` to patch.
+        """
+        def _do_patch(model: Model) -> None:
+            cds = self._resolve_layer_source(model, layer)
+            cds.patch(patch_value)
+
+        self._apply_to_models(_do_patch)
 
 
 # Override _data_sources on the generated DataModel with a typed List(Instance(ColumnDataSource))

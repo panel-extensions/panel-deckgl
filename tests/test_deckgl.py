@@ -16,7 +16,7 @@ from bokeh.core.serialization import Serializer
 from panel.models.esm import ReactiveESM as _BkReactiveESM
 from panel.pane import PaneBase, panel
 
-from panel_deckgl import DeckGL
+from panel_deckgl import BASEMAPS, DeckGL, DeckGLClickEvent, DeckGLHoverEvent
 
 
 @pytest.fixture
@@ -365,3 +365,269 @@ def test_deckgl_controls_jslink(document, comm):
     model = controls.get_root(document, comm=comm)
     assert model is not None
     assert panel(pane) is pane
+
+
+def test_basemaps_presets_and_map_style(document, comm):
+    assert "carto-positron" in BASEMAPS
+    assert "openfreemap-liberty" in BASEMAPS
+    assert "osm" in BASEMAPS
+    assert "blank" in BASEMAPS
+
+    pane = DeckGL({"layers": [], "mapStyle": "carto-dark-matter"}, map_style="carto-positron")
+    model = pane.get_root(document, comm=comm)
+    assert model.data._spec["mapStyle"] == BASEMAPS["carto-positron"]
+
+    pane.map_style = "osm"
+    assert model.data._spec["mapStyle"] == BASEMAPS["osm"]
+    assert model.data._spec["mapStyle"] is not BASEMAPS["osm"]
+
+    custom_style = {"version": 8, "sources": {}, "layers": []}
+    pane.map_style = custom_style
+    assert model.data._spec["mapStyle"] == custom_style
+
+    pane_from_spec = DeckGL({"layers": [], "mapStyle": "openfreemap-liberty"})
+    model2 = pane_from_spec.get_root(document, comm=comm)
+    assert model2.data._spec["mapStyle"] == BASEMAPS["openfreemap-liberty"]
+
+
+def test_interleaved_param(document, comm):
+    pane = DeckGL({"layers": []}, map_style="blank", interleaved=True)
+    model = pane.get_root(document, comm=comm)
+    assert model.data.interleaved is True
+
+    pane.interleaved = False
+    assert model.data.interleaved is False
+
+
+def test_polars_dataframe_layer(document, comm):
+    pl = pytest.importorskip("polars")
+    df = pl.DataFrame(
+        {
+            "lng": [-122.4, -122.5],
+            "lat": [37.7, 37.8],
+            "name": ["A", "B"],
+        }
+    )
+    pane = DeckGL({"layers": [{"@@type": "ScatterplotLayer", "data": df}]})
+    model = pane.get_root(document, comm=comm)
+
+    assert model.data._layers == [{"@@type": "ScatterplotLayer", "data": 0}]
+    cds = model.data._data_sources[0]
+    assert "index" not in cds.data
+    assert np.array_equal(cds.data["lng"], np.array([-122.4, -122.5]))
+    assert np.array_equal(cds.data["lat"], np.array([37.7, 37.8]))
+
+
+def test_pyarrow_table_layer(document, comm):
+    pa = pytest.importorskip("pyarrow")
+    table = pa.table({"lng": [-122.4, -122.5], "lat": [37.7, 37.8], "value": [10, 20]})
+    pane = DeckGL({"layers": [{"@@type": "ScatterplotLayer", "data": table}]})
+    model = pane.get_root(document, comm=comm)
+
+    cds = model.data._data_sources[0]
+    assert np.array_equal(cds.data["lng"], np.array([-122.4, -122.5]))
+    assert np.array_equal(cds.data["value"], np.array([10, 20]))
+
+
+def test_geopandas_geodataframe_layer(document, comm):
+    gpd = pytest.importorskip("geopandas")
+    from shapely.geometry import Point
+
+    gdf = gpd.GeoDataFrame(
+        {
+            "name": ["SF", "Oakland"],
+            "count": np.array([10, 20], dtype=np.int64),
+            "score": [1.5, float("nan")],
+            "ts": [pd.Timestamp("2025-01-01T12:00:00"), pd.Timestamp("2025-01-02T12:00:00")],
+        },
+        geometry=[Point(-122.4194, 37.7749), Point(-122.2711, 37.8044)],
+        crs="EPSG:4326",
+    )
+    pane = DeckGL({"layers": [{"@@type": "GeoJsonLayer", "data": gdf}]})
+    model = pane.get_root(document, comm=comm)
+
+    assert model.data._data_sources == []
+    geojson = model.data._layers[0]["data"]
+    assert geojson["type"] == "FeatureCollection"
+    assert len(geojson["features"]) == 2
+    assert geojson["features"][0]["properties"]["name"] == "SF"
+    assert geojson["features"][0]["properties"]["count"] == 10
+    assert geojson["features"][1]["properties"]["score"] is None
+    assert geojson["features"][0]["properties"]["ts"] == "2025-01-01T12:00:00"
+
+    serializer = Serializer(references=document.models.synced_references)
+    serializer.serialize(model)
+
+
+def test_binary_layer_attributes(document, comm):
+    positions = np.array([[-122.4, 37.7], [-122.5, 37.8], [-122.6, 37.9]], dtype=np.float32)
+    colors_flat = np.array([255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255], dtype=np.uint8)
+    radii = np.array([100.0, 200.0, 300.0], dtype=np.float32)
+
+    layer = {
+        "@@type": "ScatterplotLayer",
+        "id": "binary-pts",
+        "data": {
+            "length": 3,
+            "attributes": {
+                "getPosition": {"value": positions, "size": 2},
+                "getFillColor": {"value": colors_flat, "size": 4},
+                "getRadius": radii,
+            },
+        },
+    }
+    pane = DeckGL({"layers": [layer]})
+    model = pane.get_root(document, comm=comm)
+
+    layer_data = model.data._layers[0]["data"]
+    assert layer_data["__panel_deckgl_binary__"] is True
+    assert layer_data["source"] == 0
+    assert layer_data["length"] == 3
+    assert layer_data["attributes"]["getPosition"] == {"size": 2, "dtype": "float32"}
+    assert layer_data["attributes"]["getFillColor"] == {"size": 4, "dtype": "uint8"}
+    assert layer_data["attributes"]["getRadius"] == {"size": 1, "dtype": "float32"}
+
+    cds = model.data._data_sources[0]
+    assert cds.data["getPosition"].dtype == np.float32
+    assert cds.data["getPosition"].shape == (3, 2)
+    assert cds.data["getFillColor"].dtype == np.uint8
+    assert cds.data["getFillColor"].shape == (3, 4)
+    assert cds.data["getRadius"].dtype == np.float32
+    assert cds.data["getRadius"].shape == (3,)
+
+    # Updating binary layer reuses the CDS in place.
+    old_data = cds.data
+    new_radii = np.array([400.0, 500.0, 600.0], dtype=np.float32)
+    layer["data"]["attributes"]["getRadius"] = new_radii
+    pane.param.trigger("object")
+    assert cds.data is old_data
+    assert np.array_equal(cds.data["getRadius"], new_radii)
+
+
+def test_stream_and_patch_by_index_and_id(document, comm):
+    pane = DeckGL(
+        {
+            "layers": [
+                {"id": "pts", "data": [{"a": 1, "b": 2}, {"a": 3, "b": 7}]},
+                {"id": "remote", "data": "https://example.com/data.json"},
+            ]
+        }
+    )
+    model = pane.get_root(document, comm=comm)
+    cds = model.data._data_sources[0]
+
+    pane.stream({"a": [5], "b": [11]}, layer=0)
+    assert np.array_equal(cds.data["a"], np.array([1, 3, 5]))
+    assert np.array_equal(cds.data["b"], np.array([2, 7, 11]))
+
+    pane.stream([{"a": 7, "b": 13}], layer="pts", rollover=3)
+    assert np.array_equal(cds.data["a"], np.array([3, 5, 7]))
+    assert np.array_equal(cds.data["b"], np.array([7, 11, 13]))
+
+    pane.patch({"b": [(0, 99)]}, layer="pts")
+    assert np.array_equal(cds.data["b"], np.array([99, 11, 13]))
+
+    with pytest.raises(KeyError, match="missing"):
+        pane.stream({"a": [1], "b": [2]}, layer="missing")
+
+    with pytest.raises(ValueError, match="ColumnDataSource"):
+        pane.stream({"a": [1]}, layer="remote")
+
+
+def test_stream_dataframe_auto_index_and_polars(document, comm):
+    df = pd.DataFrame({"lng": [-122.4, -122.5], "lat": [37.7, 37.8]})
+    pane = DeckGL({"layers": [{"id": "df-layer", "data": df}]})
+    model = pane.get_root(document, comm=comm)
+    cds = model.data._data_sources[0]
+
+    pane.stream({"lng": -122.6, "lat": 37.9}, layer="df-layer")
+    assert len(cds.data["lng"]) == 3
+    assert list(cds.data["index"]) == [0, 1, 2]
+
+    pl = pytest.importorskip("polars")
+    pane.stream(pl.DataFrame({"lng": [-122.7], "lat": [38.0]}), layer="df-layer")
+    assert len(cds.data["lng"]) == 4
+    assert list(cds.data["index"]) == [0, 1, 2, 3]
+
+
+def test_click_and_hover_callbacks():
+    clicks: list[DeckGLClickEvent] = []
+    hovers: list[DeckGLHoverEvent] = []
+
+    pane = DeckGL({"layers": []}, on_click=clicks.append, on_hover=hovers.append)
+
+    pane._handle_msg(
+        {
+            "type": "click",
+            "coordinate": [-122.4, 37.77],
+            "index": 2,
+            "layer": "points",
+            "x": 150,
+            "y": 200,
+            "object": {"name": "San Francisco"},
+        }
+    )
+    pane._handle_msg(
+        {
+            "type": "hover",
+            "coordinate": [-122.5, 37.8],
+            "index": 1,
+            "layer": "points",
+            "x": 120,
+            "y": 180,
+            "object": {"name": "Marin"},
+        }
+    )
+
+    assert len(clicks) == 1
+    assert isinstance(clicks[0], DeckGLClickEvent)
+    assert clicks[0].coordinate == [-122.4, 37.77]
+    assert clicks[0].lng_lat == [-122.4, 37.77]
+    assert clicks[0].index == 2
+    assert clicks[0].layer == "points"
+    assert clicks[0].object == {"name": "San Francisco"}
+
+    assert len(hovers) == 1
+    assert isinstance(hovers[0], DeckGLHoverEvent)
+    assert hovers[0].object == {"name": "Marin"}
+
+
+def test_fly_to_and_fit_bounds_messages(monkeypatch):
+    sent = []
+    pane = DeckGL({"layers": []})
+    monkeypatch.setattr(pane, "_send_msg", sent.append)
+
+    pane.fly_to(-122.4, 37.77, zoom=12, pitch=45, bearing=10, duration=500)
+    assert sent[-1] == {
+        "type": "fly_to",
+        "view_state": {
+            "longitude": -122.4,
+            "latitude": 37.77,
+            "zoom": 12.0,
+            "pitch": 45.0,
+            "bearing": 10.0,
+        },
+        "duration": 500,
+    }
+
+    pane.fit_bounds([-122.5, 37.7, -122.3, 37.8], padding=20, max_zoom=14, duration=300)
+    assert sent[-1] == {
+        "type": "fit_bounds",
+        "bounds": [[-122.5, 37.7], [-122.3, 37.8]],
+        "padding": 20,
+        "max_zoom": 14.0,
+        "duration": 300,
+    }
+
+    pane.fit_bounds([[-122.5, 37.7], [-122.3, 37.8]])
+    assert sent[-1]["bounds"] == [[-122.5, 37.7], [-122.3, 37.8]]
+
+    with pytest.raises(ValueError, match="bounds"):
+        pane.fit_bounds([1, 2, 3])
+
+
+def test_initial_view_state_from_view_state_param(document, comm):
+    vs = {"longitude": -122.4, "latitude": 37.77, "zoom": 10}
+    pane = DeckGL({"layers": []}, view_state=vs)
+    model = pane.get_root(document, comm=comm)
+    assert model.data._initial_view_state == vs

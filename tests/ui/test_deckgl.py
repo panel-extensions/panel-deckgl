@@ -26,6 +26,12 @@ def _red_pixels(page):
     return (img[..., 0] > 200) & (img[..., 1] < 60) & (img[..., 2] < 60)
 
 
+def _blue_pixels(page):
+    png = page.locator(".deckgl").screenshot()
+    img = np.array(Image.open(io.BytesIO(png)).convert("RGB")).astype(int)
+    return (img[..., 0] < 60) & (img[..., 1] < 60) & (img[..., 2] > 200)
+
+
 def test_deckgl_path_layer_equal_length_paths_issue_3953(page):
     records = [
         {"coordinates": [[6.0 + 0.1 * i, 46.0], [6.0 + 0.1 * i, 46.05], [6.05 + 0.1 * i, 46.05]]}
@@ -271,6 +277,267 @@ def test_deckgl_offline_renders_without_cdn(page):
     }
     pane = DeckGL(spec, height=400, width=600)
     serve_component(page, pane)
+    _require_webgl2(page)
+
+    wait_until(lambda: _red_pixels(page).any(), page, timeout=15000)
+    assert external_requests == []
+    assert not errors
+
+
+def test_deckgl_on_click_picks_object(page):
+    events = []
+    spec = {
+        "initialViewState": {"latitude": 46.03, "longitude": 6.2, "zoom": 11},
+        "mapStyle": None,
+        "layers": [
+            {
+                "@@type": "ScatterplotLayer",
+                "id": "points",
+                "data": [{"p": [6.2, 46.03], "name": "Geneva Target"}],
+                "getPosition": "@@=p",
+                "getFillColor": [255, 0, 0],
+                "getRadius": 5000,
+                "radiusMinPixels": 40,
+                "pickable": True,
+            }
+        ],
+    }
+    pane = DeckGL(spec, height=400, width=600, on_click=events.append)
+    errors = _watch_errors(page)
+
+    serve_component(page, pane)
+    _require_webgl2(page)
+    wait_until(lambda: _red_pixels(page).any(), page, timeout=15000)
+
+    box = page.locator(".deckgl").bounding_box()
+    assert box is not None
+    page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+
+    wait_until(lambda: len(events) > 0, page, timeout=10000)
+    event = events[-1]
+    assert event.layer == "points"
+    assert event.index == 0
+    assert event.object["name"] == "Geneva Target"
+    assert pane.click_state.get("layer") == "points"
+    assert not errors
+
+
+def test_deckgl_camera_fly_to_fit_bounds_and_writable_view_state(page):
+    errors = _watch_errors(page)
+    spec = {
+        "initialViewState": {"longitude": -100, "latitude": 40, "zoom": 3},
+        "layers": [
+            {
+                "@@type": "ScatterplotLayer",
+                "data": [{"p": [-100, 40]}],
+                "getPosition": "@@=p",
+                "getRadius": 1000,
+            }
+        ],
+    }
+    pane = DeckGL(spec, map_style="blank", height=400, width=600)
+    serve_component(page, pane)
+    _require_webgl2(page)
+
+    wait_until(lambda: _basemap_center(page) == pytest.approx([-100, 40, 3], abs=1e-2), page)
+
+    # Writable view_state moves the camera and basemap directly.
+    pane.view_state = {"longitude": -122.4, "latitude": 37.77, "zoom": 10}
+    wait_until(lambda: _basemap_center(page) == pytest.approx([-122.4, 37.77, 10], abs=1e-2), page)
+
+    # fly_to animates the camera and updates view_state.
+    pane.fly_to(2.35, 48.85, zoom=8, duration=150)
+    wait_until(lambda: _basemap_center(page) == pytest.approx([2.35, 48.85, 8], abs=0.1), page, timeout=10000)
+    wait_until(
+        lambda: pane.view_state.get("longitude") is not None
+        and abs(pane.view_state["longitude"] - 2.35) < 0.2,
+        page,
+        timeout=10000,
+    )
+
+    # fit_bounds frames the requested geographic box.
+    pane.fit_bounds([6.0, 46.0, 6.4, 46.2], padding=20, duration=0)
+    wait_until(
+        lambda: _basemap_center(page) is not None
+        and abs(_basemap_center(page)[0] - 6.2) < 0.1
+        and abs(_basemap_center(page)[1] - 46.1) < 0.1,
+        page,
+        timeout=10000,
+    )
+    assert not errors
+
+
+def test_deckgl_interleaved_maplibre_overlay(page):
+    errors = _watch_errors(page)
+    spec = {
+        "initialViewState": {"longitude": 6.2, "latitude": 46.03, "zoom": 11},
+        "layers": [
+            {
+                "@@type": "ScatterplotLayer",
+                "id": "interleaved-pts",
+                "data": [{"p": [6.2, 46.03]}],
+                "getPosition": "@@=p",
+                "getFillColor": [255, 0, 0],
+                "getRadius": 2000,
+                "radiusMinPixels": 20,
+            }
+        ],
+    }
+    pane = DeckGL(spec, map_style="blank", interleaved=True, height=400, width=600)
+    serve_component(page, pane)
+    _require_webgl2(page)
+
+    # Interleaved mode shares MapLibre's single WebGL canvas.
+    expect(page.locator(".deckgl canvas")).to_have_count(1)
+    wait_until(lambda: _red_pixels(page).any(), page, timeout=15000)
+
+    pane.fly_to(7.0, 47.0, zoom=9, duration=0)
+    wait_until(lambda: _basemap_center(page) == pytest.approx([7.0, 47.0, 9], abs=1e-2), page)
+    wait_until(
+        lambda: pane.view_state.get("longitude") is not None
+        and abs(pane.view_state["longitude"] - 7.0) < 0.1,
+        page,
+        timeout=10000,
+    )
+    assert not errors
+
+
+def test_deckgl_stream_and_patch_updates_canvas(page):
+    errors = _watch_errors(page)
+    spec = {
+        "initialViewState": {"latitude": 46.03, "longitude": 6.2, "zoom": 11},
+        "mapStyle": None,
+        "layers": [
+            {
+                "@@type": "ScatterplotLayer",
+                "id": "live-pts",
+                "data": [{"p": [0.0, 0.0], "color": [0, 255, 0]}],
+                "getPosition": "@@=p",
+                "getFillColor": "@@=color",
+                "getRadius": 2000,
+                "radiusMinPixels": 25,
+            }
+        ],
+    }
+    pane = DeckGL(spec, height=400, width=600)
+    serve_component(page, pane)
+    _require_webgl2(page)
+    expect(page.locator(".deckgl canvas")).to_have_count(1)
+    page.wait_for_timeout(500)
+    assert not _red_pixels(page).any()
+
+    # Stream a red point into view.
+    pane.stream({"p": [[6.2, 46.03]], "color": [[255, 0, 0]]}, layer="live-pts")
+    wait_until(lambda: _red_pixels(page).any(), page, timeout=10000)
+
+    # Patch the streamed point's color from red to blue.
+    pane.patch({"color": [(1, [0, 0, 255])]}, layer="live-pts")
+    wait_until(lambda: _blue_pixels(page).any() and not _red_pixels(page).any(), page, timeout=10000)
+    assert not errors
+
+
+def test_deckgl_binary_attributes_render(page):
+    errors = _watch_errors(page)
+    positions = np.array([[6.2, 46.03]], dtype=np.float32)
+    colors = np.array([[255, 0, 0, 255]], dtype=np.uint8)
+    radii = np.array([2000.0], dtype=np.float32)
+
+    spec = {
+        "initialViewState": {"latitude": 46.03, "longitude": 6.2, "zoom": 11},
+        "mapStyle": None,
+        "layers": [
+            {
+                "@@type": "ScatterplotLayer",
+                "data": {
+                    "length": 1,
+                    "attributes": {
+                        "getPosition": {"value": positions, "size": 2},
+                        "getFillColor": {"value": colors, "size": 4},
+                        "getRadius": {"value": radii, "size": 1},
+                    },
+                },
+                "radiusMinPixels": 25,
+            }
+        ],
+    }
+    pane = DeckGL(spec, height=400, width=600)
+    serve_component(page, pane)
+    _require_webgl2(page)
+
+    wait_until(lambda: _red_pixels(page).any(), page, timeout=15000)
+    assert not errors
+
+
+def test_deckgl_geodataframe_and_polars_render(page):
+    gpd = pytest.importorskip("geopandas")
+    pl = pytest.importorskip("polars")
+    from shapely.geometry import Polygon
+
+    errors = _watch_errors(page)
+    poly = Polygon([(6.15, 46.01), (6.19, 46.01), (6.19, 46.05), (6.15, 46.05)])
+    gdf = gpd.GeoDataFrame({"name": ["Zone"]}, geometry=[poly], crs="EPSG:4326")
+    pl_df = pl.DataFrame({"lng": [6.23], "lat": [46.03]})
+
+    spec = {
+        "initialViewState": {"latitude": 46.03, "longitude": 6.2, "zoom": 11},
+        "mapStyle": None,
+        "layers": [
+            {
+                "@@type": "GeoJsonLayer",
+                "data": gdf,
+                "filled": True,
+                "getFillColor": [255, 0, 0, 255],
+            },
+            {
+                "@@type": "ScatterplotLayer",
+                "data": pl_df,
+                "getPosition": "@@=[lng, lat]",
+                "getFillColor": [0, 0, 255],
+                "getRadius": 1500,
+                "radiusMinPixels": 20,
+            },
+        ],
+    }
+    pane = DeckGL(spec, height=400, width=600)
+    serve_component(page, pane)
+    _require_webgl2(page)
+
+    wait_until(lambda: _red_pixels(page).any() and _blue_pixels(page).any(), page, timeout=15000)
+    assert not errors
+
+
+def test_deckgl_save_inline_offline(page, tmp_path):
+    spec = {
+        "initialViewState": {"latitude": 46.03, "longitude": 6.2, "zoom": 11},
+        "mapStyle": None,
+        "layers": [
+            {
+                "@@type": "ScatterplotLayer",
+                "data": [{"p": [6.2, 46.03]}],
+                "getPosition": "@@=p",
+                "getFillColor": [255, 0, 0],
+                "getRadius": 2000,
+                "radiusMinPixels": 25,
+            }
+        ],
+    }
+    pane = DeckGL(spec, height=400, width=600)
+    out = tmp_path / "deckgl_inline.html"
+    pane.save(str(out), resources="inline")
+
+    external_requests = []
+
+    def block_external(route):
+        url = route.request.url
+        if not url.startswith(("file://", "data:", "blob:")):
+            external_requests.append(url)
+            route.abort()
+        else:
+            route.continue_()
+
+    page.route("**/*", block_external)
+    errors = _watch_errors(page)
+    page.goto(out.as_uri())
     _require_webgl2(page)
 
     wait_until(lambda: _red_pixels(page).any(), page, timeout=15000)
