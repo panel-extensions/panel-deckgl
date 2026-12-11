@@ -1,0 +1,163 @@
+[build-system]
+requires = [
+    "hatchling",
+    "hatch-vcs",
+    "panel>=1.6.2",
+    "packaging",
+]
+build-backend = "hatchling.build"
+
+[tool.setuptools_scm]
+version_scheme = "post-release"
+
+[tool.hatch.build]
+artifacts = ["src/panel_deckgl/dist/**"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/panel_deckgl"]
+
+[tool.hatch.build.hooks.custom]
+path = 'hatch_build.py'
+
+[project]
+name = "panel-deckgl"
+dynamic = ["version"]
+description = "Interactive Deck.gl and PyDeck geospatial visualization pane for Panel."
+readme = "README.md"
+license = { text = "BSD" }
+requires-python = ">=3.10"
+authors = [{ name = "HoloViz Developers", email = "developers@holoviz.org" }]
+maintainers = [
+    { name = "Philipp Rudiger", email = "philipp@holoviz.org" },
+]
+classifiers = [
+    "License :: OSI Approved :: BSD License",
+    "Development Status :: 5 - Production/Stable",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Operating System :: OS Independent",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Natural Language :: English",
+    "Topic :: Scientific/Engineering :: Visualization",
+    "Topic :: Software Development :: Libraries",
+]
+dependencies = [
+    "numpy",
+    "packaging",
+    "panel >=1.6.2",
+]
+
+[project.entry-points."panel.extensions"]
+deckgl = "panel_deckgl"
+
+[project.urls]
+Homepage = "https://github.com/panel-extensions/panel-deckgl"
+Source = "https://github.com/panel-extensions/panel-deckgl"
+
+[project.optional-dependencies]
+pydeck = ["pydeck"]
+geopandas = ["geopandas"]
+examples = [
+    "geopandas",
+    "pandas",
+    "panel-material-ui",
+    "pydeck",
+]
+dev = [
+    "geopandas",
+    "pandas",
+    "pillow",
+    "polars",
+    "pre-commit",
+    "pyarrow",
+    "pydeck",
+    "pytest",
+    "pytest-asyncio",
+    "pytest-rerunfailures",
+    "pytest-xdist",
+    "watchfiles",
+]
+
+[tool.ruff]
+exclude = [
+    ".git",
+    "__pycache__",
+    ".tox",
+    ".eggs",
+    "*.egg",
+    "doc",
+    "dist",
+    "build",
+    "_build",
+    "examples",
+    ".ipynb_checkpoints",
+    "node_modules",
+    "hatch_build.py",
+]
+line-length = 165
+fix = true
+
+[tool.ruff.lint]
+ignore = [
+    "B905",  # `zip()` without an explicit `strict=` parameter
+    "E402",  # Module level import not at top of file
+    "E712",  # Avoid equality comparisons to True
+    "E731",  # Do not assign a lambda expression, use a def
+    "N803",  # Argument name should be lowercase
+    "N806",  # Variable name should be lowercase
+]
+select = [
+    "B",
+    "E",
+    "F",
+    "W",
+    "I",
+    "PIE",
+    "T20",
+    "RUF006",
+    "UP004",
+    "UP006",
+    "UP020",
+    "UP028",
+    "UP030",
+    "UP031",
+    "UP032",
+    "UP034",
+    "UP036",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["D"]
+
+[tool.pytest.ini_options]
+addopts = "--pyargs --doctest-ignore-import-errors --color=yes"
+norecursedirs = "doc .git dist build _build .ipynb_checkpoints examples"
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+xfail_strict = true
+minversion = "7"
+log_cli_level = "INFO"
+filterwarnings = [
+    "error",
+    "ignore::DeprecationWarning",
+    "ignore::UserWarning",
+]
+testpaths = ["tests"]
+
+[tool.mypy]
+python_version = '3.10'
+no_implicit_optional = true
+check_untyped_defs = true
+
+[[tool.mypy.overrides]]
+module = "pydeck.*,polars.*,pyarrow.*,geopandas.*"
+ignore_missing_imports = true
+
+[tool.hatch.version]
+source = "vcs"
+raw-options = { version_scheme = "no-guess-dev" }

@@ -1,0 +1,2 @@
+recursive-include src/panel_deckgl/models *.js
+recursive-include src/panel_deckgl/dist *.js *.css

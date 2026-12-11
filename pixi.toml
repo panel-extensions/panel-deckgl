@@ -1,0 +1,132 @@
+[workspace]
+name = "panel-deckgl"
+channels = ["pyviz/label/dev", "conda-forge"]
+platforms = ["osx-arm64", "osx-64", "linux-64", "win-64"]
+
+[tasks]
+postinstall = "pip install --no-build-isolation --no-deps --disable-pip-version-check -e ."
+compile = { cmd = "python hatch_build.py", env = { PYTHONPATH = "./src:$PYTHONPATH" } }
+compile-dev = { cmd = "python hatch_build.py --build-dir build --watch", env = { PYTHONPATH = "./src:$PYTHONPATH" } }
+
+[dependencies]
+python = ">=3.10"
+panel = ">=1.6.2"
+numpy = "*"
+packaging = "*"
+watchfiles = "*"
+pip = "*"
+setuptools = ">=61"
+setuptools-scm = "*"
+hatchling = "*"
+hatch-vcs = "*"
+nodejs = ">=18"
+esbuild = "*"
+
+[feature.py310.dependencies]
+python = "3.10.*"
+[feature.py311.dependencies]
+python = "3.11.*"
+[feature.py312.dependencies]
+python = "3.12.*"
+[feature.py313.dependencies]
+python = "3.13.*"
+
+[environments]
+default = ["test"]
+py310 = ["py310", "test"]
+py311 = ["py311", "test"]
+py312 = ["py312", "test"]
+py313 = ["py313", "test"]
+test-ui = ["py312", "test", "test-ui"]
+test-examples = ["py312", "test", "examples"]
+docs = ["docs"]
+build = ["build"]
+lint = { features = ["lint"], no-default-feature = true }
+
+# =============================================
+# ================== TEST =====================
+# =============================================
+
+[feature.test.dependencies]
+pytest = ">=6"
+pytest-asyncio = "*"
+pytest-cov = "*"
+pytest-rerunfailures = "*"
+pytest-xdist = "*"
+mypy = "*"
+# panel.tests.conftest imports pandas, which panel does not require.
+pandas = "*"
+pillow = "*"
+polars = "*"
+pyarrow = "*"
+geopandas = "*"
+pydeck = "*"
+
+[feature.test.tasks]
+test = "pytest"
+test-coverage = "pytest --cov=panel_deckgl --cov-report=xml --cov-report=term-missing"
+
+[feature.test-ui.dependencies]
+playwright = ">=1.61.0"
+playwright-python = ">=1.61.0"
+pytest-playwright = "*"
+
+[feature.test-ui.activation.env]
+PLAYWRIGHT_BROWSERS_PATH = ".pixi/playwright-browsers"
+
+[feature.test-ui.tasks]
+_install = "pip install --no-deps --no-build-isolation --disable-pip-version-check -e ."
+_install-ui = 'playwright install chromium'
+
+[feature.test-ui.tasks.test-ui]
+cmd = 'pytest ./tests/ui --ui --browser chromium -n logical --dist loadgroup --reruns 3 --reruns-delay 10'
+depends-on = ["_install", "compile", "_install-ui"]
+
+# =============================================
+# ================ EXAMPLES ===================
+# =============================================
+
+[feature.examples.dependencies]
+ipykernel = "*"
+nbval = "*"
+panel-material-ui = "*"
+
+[feature.examples.tasks]
+test-examples = { cmd = "pytest --nbval-lax examples", depends-on = ["postinstall", "compile"] }
+
+# =============================================
+# =================== DOCS ====================
+# =============================================
+
+[feature.docs.dependencies]
+zensical = "*"
+mkdocstrings = "*"
+mkdocstrings-python = "*"
+
+[feature.docs.tasks]
+docs-build = { cmd = 'zensical build --clean', depends-on = ['postinstall'] }
+docs-serve = { cmd = 'zensical serve', depends-on = ['postinstall'] }
+
+# =============================================
+# ================== BUILD ====================
+# =============================================
+
+[feature.build.dependencies]
+python-build = "*"
+twine = "*"
+wheel = "*"
+
+[feature.build.tasks]
+build-wheel = "python -m build --no-isolation ."
+check-wheel = "twine check dist/*"
+
+# =============================================
+# =================== LINT ====================
+# =============================================
+
+[feature.lint.dependencies]
+pre-commit = "*"
+
+[feature.lint.tasks]
+pre-commit-install = "pre-commit install"
+pre-commit-run = "pre-commit run -a"
