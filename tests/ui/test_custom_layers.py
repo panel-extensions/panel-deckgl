@@ -356,6 +356,57 @@ def test_layer_module_set_change_keeps_deck_and_camera(page, echo_module):
     assert page.evaluate(_deck_js("return view.deckGL === window.__deck"))
 
 
+
+def test_new_initial_view_state_with_module_change_jumps_camera(page, echo_module):
+    DeckGL.register_layer_module("echo", echo_module, layers=["EchoLayer"])
+    red = {
+        "@@type": "ScatterplotLayer",
+        "id": "red",
+        "data": [{"p": [6.2, 46.03]}],
+        "getPosition": "@@=p",
+        "getFillColor": [255, 0, 0],
+        "getRadius": 2000,
+        "radiusMinPixels": 25,
+    }
+    echo = {"@@type": "EchoLayer", "id": "echo", "data": [{"p": [60.0, 10.0]}], "payloadSize": 16}
+    spec = {
+        "initialViewState": {"latitude": 46.03, "longitude": 6.2, "zoom": 11},
+        "mapStyle": None,
+        "layers": [red],
+    }
+    pane = DeckGL(spec, height=400, width=600)
+    serve_component(page, pane)
+    _require_webgl2(page)
+    wait_until(lambda: _red_pixels(page).any(), page, timeout=15000)
+
+    # The new initialViewState arrives in the same update that loads a module.
+    pane.object = {
+        "initialViewState": {"latitude": 10.0, "longitude": 60.0, "zoom": 11},
+        "mapStyle": None,
+        "layers": [red, echo],
+    }
+    wait_until(lambda: _shows_blue(page), page, timeout=15000)
+    page.wait_for_timeout(300)
+    assert not _red_pixels(page).any(), "camera did not jump to the new initialViewState"
+
+
+def test_rebuild_requested_while_module_loads_is_kept(page, echo_module):
+    DeckGL.register_layer_module("echo", echo_module, layers=["EchoLayer"])
+    spec = {k: v for k, v in SPEC.items() if k != "mapStyle"}
+    pane = DeckGL(dict(spec, layers=[]), map_style="blank", height=400, width=600)
+    serve_component(page, pane)
+    _require_webgl2(page)
+    wait_until(lambda: page.evaluate(_deck_js("return view.deckGL != null")), page, timeout=15000)
+    assert not page.evaluate(_deck_js("return typeof view.deckGL.onAdd === 'function'"))
+
+    pane.param.update(object=dict(spec, layers=[dict(SPEC["layers"][0], payloadSize=16)]), interleaved=True)
+    wait_until(lambda: _shows_blue(page), page, timeout=15000)
+    wait_until(
+        lambda: page.evaluate(_deck_js("return typeof view.deckGL.onAdd === 'function'")),
+        page,
+        timeout=5000,
+    )
+
 @pytest.fixture
 def listen_module(tmp_path):
     path = tmp_path / "listen_layer.js"

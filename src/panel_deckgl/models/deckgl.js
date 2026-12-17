@@ -990,13 +990,15 @@ export function render({model, view, el}) {
     pendingUpdate = true
     queueMicrotask(() => {
       pendingUpdate = false
+      // Checked before consuming the pending flags so a rebuild or camera
+      // jump requested while modules load survives until the post-load update.
+      if (destroyed || layerModulesPending()) {
+        return
+      }
       const doRebuild = pendingRebuild
       const jumpVs = pendingJumpViewState
       pendingRebuild = false
       pendingJumpViewState = null
-      if (destroyed || layerModulesPending()) {
-        return
-      }
       const nextMapStyleKey = JSON.stringify(model._spec?.mapStyle ?? null)
       if (doRebuild || (!deck && !overlay) || nextMapStyleKey !== currentMapStyleKey) {
         buildDeck()
