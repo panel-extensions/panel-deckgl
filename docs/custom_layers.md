@@ -60,16 +60,17 @@ DeckGL({
 DeckGL(spec, layer_modules={"my-layers": "https://cdn.example.com/my-layers@1.0/index.js"})
 ```
 
-Modules are loaded with a dynamic `import()` before the specification is first converted, and the deck is rebuilt when the set of modules changes.
+Modules are loaded with a dynamic `import()` before the specification is first converted. When the set of modules changes, for example because a layer type from a registered module is added to the specification, the new modules are loaded and the specification is converted again. The deck itself is not rebuilt, so the camera, the basemap and the state of existing layers are kept.
 
 ### How modules reach the browser
 
 A module can be a URL or a local file. URLs are imported as they are, so they need network access. Local files work offline:
 
-- If the file lives in a directory registered as a Bokeh extension, `panel serve` and Jupyter load it from that directory by URL. Relative imports and `import.meta.url` work, and the browser caches the file.
+- If the file lives in a directory registered as a Bokeh extension, `panel serve` loads it from that directory by URL. Relative imports and `import.meta.url` work, and the browser caches the file.
+- Jupyter loads it by URL from Panel's Jupyter server extension only if the server process can find the directory too. The server doesn't see `extension_dirs` registered in the kernel, so it only resolves the conventional layout: an extension named `my-package` whose directory is the `dist` folder of the importable package `my_package`.
 - Otherwise, and always in `save(..., resources="inline")` exports, the source is inlined into the page and imported from a `blob:` URL. The module then has to be a single file.
 
-To serve a package's modules by URL, register its distribution directory with Bokeh:
+To serve a package's modules by URL, register its `dist` directory with Bokeh under the package's name:
 
 ```python
 from bokeh.embed.bundle import extension_dirs

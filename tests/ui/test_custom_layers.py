@@ -17,6 +17,50 @@ pytestmark = pytest.mark.ui
 
 PAYLOAD_SIZE = 4 * 1024 * 1024
 
+# Records every message it receives, for messages Python sends unprompted.
+LISTEN_LAYER_MODULE = """
+export default function (imports) {
+  const {CompositeLayer} = imports["@deck.gl/core"]
+  const {ScatterplotLayer} = imports["@deck.gl/layers"]
+
+  class ListenLayer extends CompositeLayer {
+    initializeState() {
+      const channel = this.context.userData.panelChannel(this.id)
+      window.__channels = {...window.__channels, [this.id]: channel}
+      const unsubscribe = channel.onMessage((msg, buffers) => {
+        window.__received = [...(window.__received ?? []), {
+          msg,
+          count: buffers.length,
+          isArrayBuffer: buffers[0] instanceof ArrayBuffer,
+          length: buffers[0]?.byteLength,
+          head: Array.from(new Float32Array(buffers[0]).slice(0, 3)),
+        }]
+      })
+      this.setState({unsubscribe})
+    }
+
+    finalizeState(context) {
+      this.state.unsubscribe?.()
+      super.finalizeState(context)
+    }
+
+    renderLayers() {
+      return new ScatterplotLayer(this.getSubLayerProps({
+        id: "points",
+        data: this.props.data,
+        getPosition: (d) => d.p,
+        getFillColor: [0, 0, 255],
+        getRadius: 2000,
+        radiusMinPixels: 25,
+      }))
+    }
+  }
+  ListenLayer.layerName = "ListenLayer"
+
+  return {classes: {ListenLayer}}
+}
+"""
+
 # Draws a blue disc, sends a patterned payload to Python on initialization
 # and turns red once Python replies, recording what the reply carried.
 ECHO_LAYER_MODULE = """
@@ -258,3 +302,108 @@ def test_layer_module_save_inline_offline(page, echo_module, tmp_path):
     wait_until(lambda: _blue_pixels(page).any(), page, timeout=15000)
     assert external_requests == []
     assert not errors
+
+
+def _deck_js(body):
+    return f"""() => {{
+      const find = (views) => {{
+        for (const view of views) {{
+          if (view.deckGL) {{ return view }}
+          const child = find(view.child_views ?? [])
+          if (child) {{ return child }}
+        }}
+      }}
+      const view = find(Object.values(Bokeh.index))
+      {body}
+    }}"""
+
+
+def test_layer_module_set_change_keeps_deck_and_camera(page, echo_module):
+    DeckGL.register_layer_module("echo", echo_module, layers=["EchoLayer"])
+    red = {
+        "@@type": "ScatterplotLayer",
+        "id": "red",
+        "data": [{"p": [6.2, 46.03]}],
+        "getPosition": "@@=p",
+        "getFillColor": [255, 0, 0],
+        "getRadius": 2000,
+        "radiusMinPixels": 25,
+    }
+    # Placed where the camera is moved to, away from initialViewState.
+    echo = {"@@type": "EchoLayer", "id": "echo", "data": [{"p": [60.0, 10.0]}], "payloadSize": 16}
+    spec = {
+        "initialViewState": {"latitude": 46.03, "longitude": 6.2, "zoom": 11},
+        "mapStyle": None,
+        "layers": [red],
+    }
+    pane = DeckGL(spec, height=400, width=600)
+    serve_component(page, pane)
+    _require_webgl2(page)
+    wait_until(lambda: _red_pixels(page).any(), page, timeout=15000)
+
+    pane.view_state = {"latitude": 10.0, "longitude": 60.0, "zoom": 11}
+    wait_until(lambda: not _red_pixels(page).any(), page, timeout=15000)
+    page.evaluate(_deck_js("window.__deck = view.deckGL"))
+
+    pane.object = dict(spec, layers=[red, echo])
+    wait_until(lambda: _shows_blue(page), page, timeout=15000)
+    assert not _red_pixels(page).any(), "camera reset after the module set changed"
+    assert page.evaluate(_deck_js("return view.deckGL === window.__deck"))
+
+    pane.object = spec
+    wait_until(lambda: not _shows_blue(page), page, timeout=15000)
+    assert not _red_pixels(page).any()
+    assert page.evaluate(_deck_js("return view.deckGL === window.__deck"))
+
+
+@pytest.fixture
+def listen_module(tmp_path):
+    path = tmp_path / "listen_layer.js"
+    path.write_text(LISTEN_LAYER_MODULE, encoding="utf-8")
+    DeckGL.register_layer_module("listen", path, layers=["ListenLayer"])
+    yield path
+    DeckGL.unregister_layer_module("listen")
+
+
+LISTEN_SPEC = {
+    "initialViewState": {"latitude": 46.03, "longitude": 6.2, "zoom": 11},
+    "mapStyle": None,
+    "layers": [{"@@type": "ListenLayer", "id": "selection", "data": [{"p": [6.2, 46.03]}]}],
+}
+
+
+def test_python_pushes_binary_message_unprompted(page, listen_module):
+    pane = DeckGL(LISTEN_SPEC, height=400, width=600)
+    frames = []
+    page.on("websocket", lambda ws: ws.on("framereceived", lambda payload: frames.append(payload)))
+    serve_component(page, pane)
+    _require_webgl2(page)
+    wait_until(lambda: page.evaluate("() => Boolean(window.__channels?.selection)"), page, timeout=15000)
+
+    pane.send_layer_msg("selection", {"kind": "select"}, [np.arange(1_000_000, dtype=np.float32)])
+    wait_until(lambda: page.evaluate("() => (window.__received ?? []).length") == 1, page, timeout=15000)
+    assert page.evaluate("() => window.__received[0]") == {
+        "msg": {"kind": "select"},
+        "count": 1,
+        "isArrayBuffer": True,
+        "length": 4_000_000,
+        "head": [0, 1, 2],
+    }
+    assert any(isinstance(frame, bytes) and len(frame) == 4_000_000 for frame in frames)
+
+
+def test_browser_sends_typed_array_view_unprompted(page, listen_module):
+    pane = DeckGL(LISTEN_SPEC, height=400, width=600)
+    received = []
+    pane.on_layer_msg("selection", received.append)
+    serve_component(page, pane)
+    _require_webgl2(page)
+    wait_until(lambda: page.evaluate("() => Boolean(window.__channels?.selection)"), page, timeout=15000)
+
+    # A subarray with a non-zero offset only sends the bytes it covers.
+    page.evaluate(
+        "() => window.__channels.selection.send({box: [1, 2, 3, 4]}, [new Float64Array([1.5, 2.5, 3.5]).subarray(1, 2)])"
+    )
+    wait_until(lambda: len(received) == 1, page, timeout=15000)
+    assert received[0].msg == {"box": [1, 2, 3, 4]}
+    assert np.frombuffer(received[0].buffers[0], dtype=np.float64).tolist() == [2.5]

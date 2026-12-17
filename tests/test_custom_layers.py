@@ -124,6 +124,65 @@ def test_extension_dir_module_served_by_url(module_file):
         del extension_dirs["panel-deckgl-test"]
 
 
+@pytest.fixture
+def jupyter_endpoint(monkeypatch):
+    import panel.io.resources as resources
+
+    monkeypatch.setattr(resources, "NOTEBOOK_RESOURCES", True)
+    monkeypatch.setattr(resources, "jupyter_endpoint_available", lambda: True)
+    monkeypatch.setattr(resources, "jupyter_endpoint_root", lambda: "http://localhost:8888/panel-preview/")
+
+
+@pytest.fixture
+def dist_package(tmp_path, monkeypatch):
+    """A package laid out the way Panel's Jupyter server extension expects."""
+    package = tmp_path / "site" / "pdg_test_layers"
+    (package / "dist").mkdir(parents=True)
+    (package / "__init__.py").write_text("")
+    module = package / "dist" / "echo_layer.js"
+    module.write_text(MODULE_SOURCE, encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path / "site"))
+    extension_dirs["pdg-test-layers"] = package / "dist"
+    yield module
+    del extension_dirs["pdg-test-layers"]
+    for name in list(DeckGL.layer_module_registry):
+        if name.startswith("test-"):
+            DeckGL.unregister_layer_module(name)
+
+
+def test_jupyter_url_for_conventional_dist(jupyter_endpoint, dist_package):
+    spec = _layer_module_spec("test", dist_package, None)
+    assert spec["url"].startswith(
+        "http://localhost:8888/panel-preview/static/extensions/pdg-test-layers/echo_layer.js?v="
+    )
+    assert "source" not in spec
+
+
+def test_jupyter_inlines_unresolvable_extension_dir(jupyter_endpoint, module_file):
+    # The Jupyter server can't see extension dirs that don't follow the
+    # <package>/dist convention, so the module has to be inlined.
+    extension_dirs["panel-deckgl-test"] = module_file.parent
+    try:
+        assert _layer_module_spec("test", module_file, None)["source"] == MODULE_SOURCE
+    finally:
+        del extension_dirs["panel-deckgl-test"]
+
+
+def test_inline_save_inlines_extension_module(jupyter_endpoint, dist_package, tmp_path):
+    DeckGL.register_layer_module("test-echo", dist_package)
+    out = tmp_path / "out.html"
+    DeckGL({"layers": []}).save(str(out), resources="inline")
+    html = out.read_text()
+    assert "static/extensions/pdg-test-layers" not in html
+    assert "return {classes: {}}" in html
+
+
+def test_register_layers_string(document, comm, module_file):
+    DeckGL.register_layer_module("test-echo", module_file, layers="EchoLayer")
+    model = DeckGL(SPEC).get_root(document, comm=comm)
+    assert _names(model) == ["test-echo"]
+
+
 @pytest.mark.parametrize("buffer", [
     b"\x01\x02\x03\x04",
     bytearray(b"\x01\x02\x03\x04"),

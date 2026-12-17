@@ -462,12 +462,29 @@ export function render({model, view, el}) {
     }
   }
 
+  function makeConverter() {
+    const converter = createConverter()
+    for (const config of moduleConfigs) {
+      converter.mergeConfiguration(config)
+    }
+    if (model.configuration) {
+      try {
+        const cfg = new Function(`return (${model.configuration})`)()
+        converter.mergeConfiguration(cfg)
+      } catch (err) {
+        console.error(err)
+      }
+    }
+    return converter
+  }
+
   // Returns true while the layer modules the model asks for are loading;
-  // a rebuild is scheduled once they are available.
+  // an update is scheduled once they are available.
   function layerModulesPending() {
     const specs = model._layer_modules || []
     const key = layerModulesKey(specs)
     if (key === loadedModulesKey) {
+      loadingModulesKey = null
       return false
     }
     if (key === loadingModulesKey) {
@@ -488,7 +505,11 @@ export function render({model, view, el}) {
       })
       loadedModulesKey = key
       loadingModulesKey = null
-      scheduleUpdate({rebuild: true})
+      // Swapping the converter is enough: deck.gl matches layers by id and
+      // constructor, and the classes are cached per page, so existing layers,
+      // the camera and the WebGL context survive a module set change.
+      jsonConverter = makeConverter()
+      scheduleUpdate()
     })
     return true
   }
@@ -822,18 +843,7 @@ export function render({model, view, el}) {
     container.style.height = "100%"
     el.appendChild(container)
 
-    jsonConverter = createConverter()
-    for (const config of moduleConfigs) {
-      jsonConverter.mergeConfiguration(config)
-    }
-    if (model.configuration) {
-      try {
-        const cfg = new Function(`return (${model.configuration})`)()
-        jsonConverter.mergeConfiguration(cfg)
-      } catch (err) {
-        console.error(err)
-      }
-    }
+    jsonConverter = makeConverter()
 
     const props = convertSpec()
     const getTooltip = makeTooltip(model.tooltips, props.layers)

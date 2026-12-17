@@ -6,6 +6,7 @@ from __future__ import annotations
 import copy
 import datetime as dt
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -209,23 +210,80 @@ def _read_module_source(path: Path) -> tuple[str, str]:
     return cached[1], cached[2]
 
 
-def _extension_resource_path(path: Path) -> str | None:
-    """The `static/extensions/<name>/...` path of a file in a Bokeh extension dir."""
+def _extension_resource_path(path: Path) -> tuple[str, Path] | None:
+    """
+    The `static/extensions/<name>/...` path of a file in a Bokeh extension
+    dir, and the directory it was found in.
+    """
     for ext, dist_dir in extension_dirs.items():
+        root = Path(dist_dir).absolute()
         try:
-            rel = path.relative_to(Path(dist_dir).absolute())
+            rel = path.relative_to(root)
         except ValueError:
             continue
-        return f"static/extensions/{ext}/{rel.as_posix()}"
+        return f"static/extensions/{ext}/{rel.as_posix()}", root
     return None
 
 
-def _layer_module_url(ext_path: str, doc: Document | None) -> str | None:
+def _jupyter_serves_extension(ext_path: str, root: Path) -> bool:
+    """
+    Whether Panel's Jupyter server extension can serve files from `root`.
+
+    `extension_dirs` registered in the kernel are invisible to the Jupyter
+    server process, which only finds an extension by convention: the
+    `dist` directory of an importable package named like the extension
+    with dashes replaced by underscores (see Panel's `find_extension_dist`).
+    """
+    module = ext_path.split("/")[2].replace("-", "_")
+    if not module.isidentifier():
+        return False
+    try:
+        spec = importlib.util.find_spec(module)
+    except (ImportError, ValueError):
+        return False
+    if spec is None or spec.origin in (None, "namespace") or not spec.submodule_search_locations:
+        return False
+    root = root.resolve()
+    for search_location in spec.submodule_search_locations:
+        location = Path(search_location).resolve()
+        if (location / "dist").resolve() == root and not _implicit_cwd_package(location):
+            return True
+    return False
+
+
+def _implicit_cwd_package(location: Path) -> bool:
+    # The server skips packages it can only import through the implicit
+    # '' sys.path entry, which usually points at the notebook root.
+    cwd = Path.cwd().resolve()
+    if location.parent != cwd:
+        return False
+    implicit = explicit = False
+    for entry in sys.path:
+        if entry in ("", "."):
+            implicit = True
+        elif Path(entry).resolve() == cwd:
+            explicit = True
+    return implicit and not explicit
+
+
+def _resource_mode() -> str:
+    try:
+        from panel.io.resources import get_resource_mode
+    except ImportError:
+        from panel.io import resources
+
+        return resources.RESOURCE_MODE
+    return get_resource_mode()
+
+
+def _layer_module_url(ext_path: str, root: Path, doc: Document | None) -> str | None:
     if doc is not None and doc.session_context and doc.session_context.server_context:
         return (f"{state.rel_path}/" if state.rel_path else "./") + ext_path
     try:
         from panel.io.resources import notebook_extension_url
     except ImportError:
+        return None
+    if not _jupyter_serves_extension(ext_path, root):
         return None
     return notebook_extension_url(ext_path)
 
@@ -234,8 +292,9 @@ def _layer_module_spec(name: str, module: str | Path, doc: Document | None) -> d
     path = _layer_module_path(module)
     if path is None:
         return {"name": name, "url": os.fspath(module), "key": os.fspath(module)}
-    ext_path = _extension_resource_path(path)
-    url = None if ext_path is None else _layer_module_url(ext_path, doc)
+    url = None
+    if _resource_mode() != "inline" and (found := _extension_resource_path(path)):
+        url = _layer_module_url(*found, doc)
     if url is not None:
         version = hashlib.sha256(str(path.stat().st_mtime).encode("utf-8")).hexdigest()[:16]
         url = f"{url}?v={version}"
@@ -592,6 +651,8 @@ class DeckGL(JSComponent, Pane):
         path = _layer_module_path(module)
         if isinstance(module, os.PathLike) and (path is None or not path.is_file()):
             raise FileNotFoundError(f"Layer module {os.fspath(module)!r} does not exist.")
+        if isinstance(layers, str):
+            layers = [layers]
         _LAYER_MODULES[name] = _LayerModule(
             name, path if path is not None else os.fspath(module), None if layers is None else frozenset(layers)
         )
