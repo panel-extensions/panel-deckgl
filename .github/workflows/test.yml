@@ -49,7 +49,7 @@ jobs:
         run: |
           MATRIX=$(jq -nsc '{
               "os": ["ubuntu-latest", "macos-latest", "windows-latest"],
-              "environment": ["py310", "py313"]
+              "environment": ["py312", "py313"]
           }')
           echo "MATRIX=$MATRIX" >> $GITHUB_ENV
       - name: Set test matrix with 'full' option
@@ -57,7 +57,7 @@ jobs:
         run: |
           MATRIX=$(jq -nsc '{
               "os": ["ubuntu-latest", "macos-latest", "windows-latest"],
-              "environment": ["py310", "py311", "py312", "py313"]
+              "environment": ["py312", "py313"]
           }')
           echo "MATRIX=$MATRIX" >> $GITHUB_ENV
 
