@@ -6,6 +6,7 @@ from .panes import (
     DeckGL,
     DeckGLClickEvent,
     DeckGLHoverEvent,
+    DeckGLLayerMessage,
 )
 
 __all__ = (
@@ -15,5 +16,6 @@ __all__ = (
     "DeckGL",
     "DeckGLClickEvent",
     "DeckGLHoverEvent",
+    "DeckGLLayerMessage",
     "__version__",
 )

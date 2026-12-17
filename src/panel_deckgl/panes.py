@@ -27,6 +27,7 @@ from panel.custom import JSComponent
 from panel.io.document import hold, unlocked
 from panel.io.notebook import push
 from panel.io.state import set_curdoc, state
+from panel.models.esm import DataEvent, ESMEvent
 from panel.pane.base import Pane
 from panel.util import classproperty
 from panel.util.dataframe import is_dataframe, is_indexless, to_column_data
@@ -35,6 +36,7 @@ from .__version import __version__
 
 if t.TYPE_CHECKING:
     from bokeh.document import Document
+    from bokeh.events import Event
     from bokeh.model import Model
 
 DECKGL_VERSION = "9.4.2"
@@ -130,6 +132,151 @@ class DeckGLHoverEvent(DeckGLPickEvent):
     """Event emitted when the user hovers over a DeckGL plot."""
 
     event_name = "deckgl-hover"
+
+
+class DeckGLLayerMessage:
+    """
+    A message sent by a layer in the browser to Python over its layer channel.
+
+    Attributes
+    ----------
+    layer: str
+        The id of the layer that sent the message.
+    msg: Any
+        The JSON payload of the message.
+    buffers: list[memoryview]
+        The binary buffers sent alongside the message.
+    """
+
+    def __init__(
+        self,
+        pane: DeckGL,
+        layer: str,
+        msg: t.Any = None,
+        buffers: Sequence[memoryview] = (),
+        model: Model | None = None,
+    ) -> None:
+        self.layer = layer
+        self.msg = msg
+        self.buffers = list(buffers)
+        self._pane = pane
+        self._model = model
+
+    def reply(self, msg: t.Any = None, buffers: Sequence[t.Any] | None = None) -> None:
+        """
+        Send a message back to the layer in the view the message came from.
+
+        May be called after the handler returned, e.g. from an async task
+        or a thread.
+        """
+        self._pane._send_layer_payload(self.layer, msg, buffers, model=self._model)
+
+    def __repr__(self) -> str:
+        sizes = [b.nbytes for b in self.buffers]
+        return f"{type(self).__name__}(layer={self.layer!r}, msg={self.msg!r}, buffers={sizes!r})"
+
+
+class _LayerModule(t.NamedTuple):
+    name: str
+    module: str | Path
+    layers: frozenset[str] | None
+
+
+_LAYER_MODULES: dict[str, _LayerModule] = {}
+
+_SOURCE_CACHE: dict[Path, tuple[float, str, str]] = {}
+
+
+def _is_url(module: str) -> bool:
+    return "://" in module or module.startswith(("//", "data:", "blob:"))
+
+
+def _layer_module_path(module: str | os.PathLike) -> Path | None:
+    if isinstance(module, os.PathLike):
+        return Path(module).absolute()
+    if not _is_url(module) and Path(module).is_file():
+        return Path(module).absolute()
+    return None
+
+
+def _read_module_source(path: Path) -> tuple[str, str]:
+    mtime = path.stat().st_mtime
+    cached = _SOURCE_CACHE.get(path)
+    if cached is None or cached[0] != mtime:
+        source = path.read_text(encoding="utf-8")
+        digest = hashlib.sha256(source.encode("utf-8")).hexdigest()[:16]
+        _SOURCE_CACHE[path] = cached = (mtime, source, digest)
+    return cached[1], cached[2]
+
+
+def _extension_resource_path(path: Path) -> str | None:
+    """The `static/extensions/<name>/...` path of a file in a Bokeh extension dir."""
+    for ext, dist_dir in extension_dirs.items():
+        try:
+            rel = path.relative_to(Path(dist_dir).absolute())
+        except ValueError:
+            continue
+        return f"static/extensions/{ext}/{rel.as_posix()}"
+    return None
+
+
+def _layer_module_url(ext_path: str, doc: Document | None) -> str | None:
+    if doc is not None and doc.session_context and doc.session_context.server_context:
+        return (f"{state.rel_path}/" if state.rel_path else "./") + ext_path
+    try:
+        from panel.io.resources import notebook_extension_url
+    except ImportError:
+        return None
+    return notebook_extension_url(ext_path)
+
+
+def _layer_module_spec(name: str, module: str | Path, doc: Document | None) -> dict[str, t.Any]:
+    path = _layer_module_path(module)
+    if path is None:
+        return {"name": name, "url": os.fspath(module), "key": os.fspath(module)}
+    ext_path = _extension_resource_path(path)
+    url = None if ext_path is None else _layer_module_url(ext_path, doc)
+    if url is not None:
+        version = hashlib.sha256(str(path.stat().st_mtime).encode("utf-8")).hexdigest()[:16]
+        url = f"{url}?v={version}"
+        return {"name": name, "url": url, "key": url}
+    source, digest = _read_module_source(path)
+    return {"name": name, "source": source, "key": f"{name}:{digest}"}
+
+
+def _collect_types(obj: t.Any, types: set[str]) -> None:
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            if key == "@@type" and isinstance(value, str):
+                types.add(value)
+            elif key != "data":
+                _collect_types(value, types)
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            _collect_types(item, types)
+
+
+def _to_wire_buffer(buffer: t.Any) -> bytes | np.ndarray:
+    # Bokeh sends bytes and ndarrays as binary buffers but not memoryviews,
+    # so other buffers become a zero-copy uint8 view.
+    if isinstance(buffer, bytes):
+        return buffer
+    if isinstance(buffer, np.ndarray):
+        array = np.ascontiguousarray(buffer)
+    else:
+        try:
+            array = np.frombuffer(memoryview(buffer).cast("B"), dtype=np.uint8)
+        except TypeError:
+            raise TypeError(
+                f"Layer message buffers must be bytes-like or NumPy arrays, got {type(buffer).__name__}."
+            ) from None
+    return array.reshape(-1).view(np.uint8)
+
+
+def _from_wire_buffer(buffer: t.Any) -> memoryview:
+    if isinstance(buffer, np.ndarray):
+        return memoryview(np.ascontiguousarray(buffer).reshape(-1).view(np.uint8))
+    return memoryview(buffer).cast("B")
 
 
 def lower_camel_case_keys(attrs: dict[str, t.Any]) -> None:
@@ -305,6 +452,12 @@ class DeckGL(JSComponent, Pane):
     configuration = param.String(default="", doc="""
         Custom configuration dictionary as a JSON/JS string.""")
 
+    layer_modules = param.Dict(default={}, doc="""
+        Extra layer modules for this pane, mapping a module name to a URL
+        or a local file path. They are loaded in addition to the modules
+        registered with `DeckGL.register_layer_module` and override
+        registered modules of the same name.""")
+
     click_state = param.Dict(default={}, doc="""
         Contains the last click event on the DeckGL plot.""")
 
@@ -327,6 +480,8 @@ class DeckGL(JSComponent, Pane):
     _initial_view_state = param.Dict(default={}, precedence=-1, doc="Initial camera view state.")
 
     _data_sources = param.List(default=[], precedence=-1, doc="ColumnDataSources for layer data.")
+
+    _layer_modules = param.List(default=[], precedence=-1, doc="Layer modules the frontend loads.")
 
     _bundle = DIST_PATH / "panel-deckgl.bundle.js"
 
@@ -358,9 +513,10 @@ class DeckGL(JSComponent, Pane):
     _rename: t.ClassVar[Mapping[str, str | None]] = {
         "object": None,
         "map_style": None,
+        "layer_modules": None,
     }
 
-    _rerender_params: t.ClassVar[list[str]] = ["object", "map_style"]
+    _rerender_params: t.ClassVar[list[str]] = ["object", "map_style", "layer_modules"]
 
     _pydeck_encoders_are_added: t.ClassVar[bool] = False
 
@@ -373,6 +529,7 @@ class DeckGL(JSComponent, Pane):
         hover_handler = params.pop("on_hover", None)
         self._on_click_callbacks: list[Callable[[DeckGLClickEvent], None]] = []
         self._on_hover_callbacks: list[Callable[[DeckGLHoverEvent], None]] = []
+        self._layer_msg_callbacks: dict[str, list[Callable[[DeckGLLayerMessage], t.Any]]] = defaultdict(list)
         super().__init__(object=object, **params)
         if click_handler is not None:
             self.on_click(click_handler)
@@ -402,9 +559,71 @@ class DeckGL(JSComponent, Pane):
     def _bundle_path(cls) -> os.PathLike | None:
         return cls._bundle
 
+    @classmethod
+    def register_layer_module(
+        cls,
+        name: str,
+        module: str | os.PathLike,
+        layers: Sequence[str] | None = None,
+    ) -> None:
+        """
+        Register an ES module that provides extra deck.gl layer classes.
+
+        The module's default export is either a JSONConverter configuration
+        (`{"classes": {...}, "functions": {...}, ...}` or just a mapping of
+        class names to classes) or a function returning one. The function
+        is called with the bundle's own deck.gl, luma.gl and loaders.gl
+        modules keyed by package name, e.g. `imports["@deck.gl/core"]`, and
+        may return a Promise.
+
+        Parameters
+        ----------
+        name: str
+            Unique name of the module; registering a name again replaces it.
+        module: str or os.PathLike
+            A URL, or the path of a local file. Files inside a registered
+            Bokeh extension directory are served from it in `panel serve`
+            and Jupyter, all other files are inlined into the page.
+        layers: list[str] or None
+            The `@@type` names the module provides. If given, the module is
+            only loaded by panes whose specification uses one of them,
+            otherwise every pane loads it.
+        """
+        path = _layer_module_path(module)
+        if isinstance(module, os.PathLike) and (path is None or not path.is_file()):
+            raise FileNotFoundError(f"Layer module {os.fspath(module)!r} does not exist.")
+        _LAYER_MODULES[name] = _LayerModule(
+            name, path if path is not None else os.fspath(module), None if layers is None else frozenset(layers)
+        )
+
+    @classmethod
+    def unregister_layer_module(cls, name: str) -> None:
+        """Remove a layer module registered with `register_layer_module`."""
+        _LAYER_MODULES.pop(name, None)
+
+    @classproperty
+    def layer_module_registry(cls) -> dict[str, str | Path]:
+        """The registered layer modules, mapping name to URL or path."""
+        return {name: entry.module for name, entry in _LAYER_MODULES.items()}
+
+    def _resolve_layer_modules(
+        self, spec: dict[str, t.Any], layers: list[t.Any], doc: Document | None
+    ) -> list[dict[str, t.Any]]:
+        types: set[str] = set()
+        _collect_types(spec, types)
+        _collect_types(layers, types)
+        modules: dict[str, str | Path] = {}
+        for name, entry in _LAYER_MODULES.items():
+            if entry.layers is None or entry.layers & types:
+                modules[name] = entry.module
+        for name, module in self.layer_modules.items():
+            path = _layer_module_path(module)
+            modules[name] = path if path is not None else module
+        return [_layer_module_spec(name, module, doc) for name, module in modules.items()]
+
     @property
     def _synced_params(self) -> list[str]:
-        ignored = ["name", "default_layout", "loading", "background", "object", "map_style"]
+        ignored = ["name", "default_layout", "loading", "background", "object", "map_style", "layer_modules"]
         return [p for p in self.param if p not in ignored]
 
     @property
@@ -631,6 +850,7 @@ class DeckGL(JSComponent, Pane):
         data_model._layers = layers
         data_model._initial_view_state = initial_view_state
         data_model._data_sources = sources
+        data_model._layer_modules = self._resolve_layer_modules(spec, layers, doc)
         data_model.tooltips = transformed["tooltip"]
         data_model.configuration = transformed["configuration"]
         data_model.mapbox_api_key = transformed["mapbox_api_key"]
@@ -658,6 +878,7 @@ class DeckGL(JSComponent, Pane):
             "_layers": layers,
             "_initial_view_state": initial_view_state,
             "_data_sources": sources,
+            "_layer_modules": self._resolve_layer_modules(spec, layers, model.document),
             "tooltips": transformed["tooltip"],
             "configuration": transformed["configuration"],
             "mapbox_api_key": transformed["mapbox_api_key"],
@@ -668,6 +889,96 @@ class DeckGL(JSComponent, Pane):
                 data_model.update(**updates)
         else:
             data_model.update(**updates)
+
+    def _process_event(self, event: Event) -> None:
+        data = getattr(event, "data", None)
+        if isinstance(event, DataEvent) and isinstance(data, dict) and data.get("type") == "layer_msg":
+            self._handle_layer_msg(data, getattr(event, "model", None))
+            return
+        super()._process_event(event)
+
+    def _handle_layer_msg(self, data: dict[str, t.Any], model: Model | None) -> None:
+        layer = data.get("layer")
+        callbacks = self._layer_msg_callbacks.get(layer) if isinstance(layer, str) else None
+        if not callbacks:
+            return
+        message = DeckGLLayerMessage(
+            self,
+            t.cast("str", layer),
+            data.get("msg"),
+            [_from_wire_buffer(b) for b in data.get("buffers") or []],
+            model=model,
+        )
+        for callback in list(callbacks):
+            state.execute(partial(callback, message), schedule=False)
+
+    def _send_layer_payload(
+        self,
+        layer: str,
+        msg: t.Any = None,
+        buffers: Sequence[t.Any] | None = None,
+        model: Model | None = None,
+    ) -> None:
+        payload = {
+            "type": "layer_msg",
+            "layer": layer,
+            "msg": msg,
+            "buffers": [_to_wire_buffer(b) for b in buffers or []],
+        }
+        fake_roots = getattr(state, "_fake_roots", ())
+        for ref, (target, _) in self._models.copy().items():
+            if ref not in state._views or ref in fake_roots or (model is not None and target is not model):
+                continue
+            event = ESMEvent(model=target, data=payload)
+            _, root, doc, comm = state._views[ref]
+            if comm or state._unblocked(doc) or not doc.session_context:
+                with unlocked():
+                    doc.callbacks.send_event(event)
+                if comm and "embedded" not in root.tags:
+                    push(doc, comm)
+            else:
+                doc.add_next_tick_callback(partial(doc.callbacks.send_event, event))
+
+    def on_layer_msg(self, layer: str, callback: Callable[[DeckGLLayerMessage], t.Any]) -> None:
+        """
+        Register a callback for messages a layer sends with
+        `context.userData.panelChannel(layerId).send(msg, buffers)`.
+
+        The callback receives a `DeckGLLayerMessage` with the `layer` id,
+        the JSON `msg` and a list of `buffers` (memoryviews), and may be
+        async. Use `message.reply(msg, buffers)` to answer the view that
+        sent the message, at any time.
+        """
+        self._layer_msg_callbacks[layer].append(callback)
+
+    def remove_layer_msg_callback(
+        self, layer: str, callback: Callable[[DeckGLLayerMessage], t.Any] | None = None
+    ) -> None:
+        """
+        Remove a callback registered with `on_layer_msg`, or all callbacks
+        for the layer if no callback is given.
+        """
+        if callback is None:
+            self._layer_msg_callbacks.pop(layer, None)
+        elif callback in self._layer_msg_callbacks.get(layer, []):
+            self._layer_msg_callbacks[layer].remove(callback)
+
+    def send_layer_msg(self, layer: str, msg: t.Any = None, buffers: Sequence[t.Any] | None = None) -> None:
+        """
+        Send a message to the layer with the given id in every view of
+        this pane.
+
+        Parameters
+        ----------
+        layer: str
+            The layer id.
+        msg: Any
+            A JSON serializable payload.
+        buffers: list of bytes-like objects or NumPy arrays
+            Binary payloads, delivered to the layer as ArrayBuffers
+            without any text encoding.
+        """
+        self._send_layer_payload(layer, msg, buffers)
 
     def _handle_msg(self, data: t.Any) -> None:
         if not isinstance(data, dict):
@@ -895,5 +1206,6 @@ DeckGL._data_model = type(
         "_spec": bp.Dict(bp.String, bp.Any, default={}),
         "_layers": bp.List(bp.Dict(bp.String, bp.Any), default=[]),
         "_initial_view_state": bp.Dict(bp.String, bp.Any, default={}),
+        "_layer_modules": bp.List(bp.Dict(bp.String, bp.Any), default=[]),
     },
 )

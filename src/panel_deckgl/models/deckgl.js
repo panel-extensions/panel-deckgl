@@ -7,7 +7,9 @@ import * as deckExt from "@deck.gl/extensions"
 import {JSONConverter} from "@deck.gl/json"
 import {MapboxOverlay} from "@deck.gl/mapbox"
 import * as carto from "@deck.gl/carto"
-import {registerLoaders} from "@loaders.gl/core"
+import * as lumaCore from "@luma.gl/core"
+import * as lumaEngine from "@luma.gl/engine"
+import * as loadersCore from "@loaders.gl/core"
 import {CSVLoader} from "@loaders.gl/csv"
 import {JSONLoader} from "@loaders.gl/json"
 import {Tiles3DLoader} from "@loaders.gl/3d-tiles"
@@ -15,6 +17,7 @@ import maplibregl from "maplibre-gl"
 import {makeTooltip} from "./tooltips.js"
 
 const {Deck, FlyToInterpolator, WebMercatorViewport, COORDINATE_SYSTEM} = deckCore
+const {registerLoaders} = loadersCore
 
 const WEBGL_UNAVAILABLE = "This browser can't draw this map: WebGL is unavailable"
 const MAPBOX_GL_VERSION = "3.0.1"
@@ -108,6 +111,77 @@ function extractFunctions() {
     }
   }
   return functionDict
+}
+
+// The bundle's own module instances, handed to layer module factories. A
+// layer module that bundled its own copy of @deck.gl/core would define layers
+// that fail deck.gl's `instanceof Layer` checks.
+const LAYER_MODULE_IMPORTS = Object.freeze({
+  "@deck.gl/core": deckCore,
+  "@deck.gl/layers": deckLayers,
+  "@deck.gl/aggregation-layers": deckAgg,
+  "@deck.gl/geo-layers": deckGeo,
+  "@deck.gl/mesh-layers": deckMesh,
+  "@deck.gl/extensions": deckExt,
+  "@deck.gl/carto": carto,
+  "@luma.gl/core": lumaCore,
+  "@luma.gl/engine": lumaEngine,
+  "@loaders.gl/core": loadersCore,
+})
+
+const CONFIGURATION_KEYS = ["classes", "functions", "enumerations", "constants"]
+
+// Keyed by module key so every pane on the page shares one set of classes;
+// deck.gl matches layers across updates by constructor.
+const LAYER_MODULES = new Map()
+
+function importLayerModule(spec) {
+  if (spec.source != null) {
+    const url = URL.createObjectURL(new Blob([spec.source], {type: "text/javascript"}))
+    return import(url).finally(() => URL.revokeObjectURL(url))
+  }
+  return import(new URL(spec.url, document.baseURI).href)
+}
+
+async function resolveLayerModule(spec) {
+  const mod = await importLayerModule(spec)
+  const exported = mod.default
+  if (exported == null) {
+    throw new Error(`Layer module "${spec.name}" has no default export.`)
+  }
+  const config = await (typeof exported === "function" ? exported(LAYER_MODULE_IMPORTS) : exported)
+  if (config == null || typeof config !== "object") {
+    throw new Error(`Layer module "${spec.name}" did not return a configuration object.`)
+  }
+  return CONFIGURATION_KEYS.some((key) => key in config) ? config : {classes: config}
+}
+
+function loadLayerModule(spec) {
+  let loaded = LAYER_MODULES.get(spec.key)
+  if (loaded == null) {
+    loaded = resolveLayerModule(spec)
+    LAYER_MODULES.set(spec.key, loaded)
+    loaded.catch(() => LAYER_MODULES.delete(spec.key))
+  }
+  return loaded
+}
+
+function layerModulesKey(specs) {
+  return JSON.stringify((specs || []).map((spec) => spec.key))
+}
+
+function toArrayBuffer(buffer) {
+  if (buffer instanceof ArrayBuffer) {
+    return buffer
+  }
+  if (ArrayBuffer.isView(buffer)) {
+    const {byteOffset, byteLength} = buffer
+    if (byteOffset === 0 && byteLength === buffer.buffer.byteLength) {
+      return buffer.buffer
+    }
+    return buffer.buffer.slice(byteOffset, byteOffset + byteLength)
+  }
+  throw new TypeError("Layer message buffers must be ArrayBuffers or TypedArrays.")
 }
 
 function createConverter() {
@@ -343,6 +417,81 @@ export function render({model, view, el}) {
   let pendingUpdate = false
   let pendingRebuild = false
   let pendingJumpViewState = null
+  let moduleConfigs = []
+  let loadedModulesKey = layerModulesKey([])
+  let loadingModulesKey = null
+  const channels = new Map()
+
+  function panelChannel(layerId) {
+    let channel = channels.get(layerId)
+    if (channel == null) {
+      const listeners = new Set()
+      channel = {
+        layerId,
+        listeners,
+        send(msg = null, buffers = null) {
+          model.send_msg({
+            type: "layer_msg",
+            layer: layerId,
+            msg,
+            buffers: Array.from(buffers ?? [], toArrayBuffer),
+          })
+        },
+        onMessage(callback) {
+          listeners.add(callback)
+          return () => listeners.delete(callback)
+        },
+      }
+      channels.set(layerId, channel)
+    }
+    return channel
+  }
+
+  function dispatchLayerMessage(msg) {
+    const channel = channels.get(msg.layer)
+    if (channel == null || channel.listeners.size === 0) {
+      return
+    }
+    const buffers = (msg.buffers || []).map(toArrayBuffer)
+    for (const callback of [...channel.listeners]) {
+      try {
+        callback(msg.msg ?? null, buffers)
+      } catch (err) {
+        console.error(err)
+      }
+    }
+  }
+
+  // Returns true while the layer modules the model asks for are loading;
+  // a rebuild is scheduled once they are available.
+  function layerModulesPending() {
+    const specs = model._layer_modules || []
+    const key = layerModulesKey(specs)
+    if (key === loadedModulesKey) {
+      return false
+    }
+    if (key === loadingModulesKey) {
+      return true
+    }
+    loadingModulesKey = key
+    Promise.allSettled(specs.map(loadLayerModule)).then((results) => {
+      if (destroyed || loadingModulesKey !== key) {
+        return
+      }
+      moduleConfigs = []
+      results.forEach((result, i) => {
+        if (result.status === "fulfilled") {
+          moduleConfigs.push(result.value)
+        } else {
+          console.error(`Failed to load DeckGL layer module "${specs[i].name}":`, result.reason)
+        }
+      })
+      loadedModulesKey = key
+      loadingModulesKey = null
+      scheduleUpdate({rebuild: true})
+    })
+    return true
+  }
 
   const viewTimeout = model.throttle?.view || 200
   const viewCb = debounce((vs) => emitViewState(buildViewStatePayload(vs)), viewTimeout)
@@ -561,6 +710,7 @@ export function render({model, view, el}) {
       onClick: (event) => onClickEvent(event),
       onHover: hoverCb,
     })
+    props.userData = {...props.userData, panelChannel}
     if (binaryDataByIndex.size > 0 && Array.isArray(props.layers)) {
       props.layers = props.layers.map((layer, index) => {
         const binaryData = binaryDataByIndex.get(index)
@@ -673,6 +823,9 @@ export function render({model, view, el}) {
     el.appendChild(container)
 
     jsonConverter = createConverter()
+    for (const config of moduleConfigs) {
+      jsonConverter.mergeConfiguration(config)
+    }
     if (model.configuration) {
       try {
         const cfg = new Function(`return (${model.configuration})`)()
@@ -831,7 +984,7 @@ export function render({model, view, el}) {
       const jumpVs = pendingJumpViewState
       pendingRebuild = false
       pendingJumpViewState = null
-      if (destroyed) {
+      if (destroyed || layerModulesPending()) {
         return
       }
       const nextMapStyleKey = JSON.stringify(model._spec?.mapStyle ?? null)
@@ -880,7 +1033,9 @@ export function render({model, view, el}) {
   }
 
   connectSources(false)
-  buildDeck()
+  if (!layerModulesPending()) {
+    buildDeck()
+  }
 
   model.on(["mapbox_api_key", "tooltips", "configuration", "interleaved"], () =>
     scheduleUpdate({rebuild: true})
@@ -888,6 +1043,7 @@ export function render({model, view, el}) {
   model.on("_spec", () => scheduleUpdate())
   model.on("_initial_view_state", () => scheduleUpdate({jumpViewState: model._initial_view_state}))
   model.on("_layers", () => scheduleUpdate())
+  model.on("_layer_modules", () => scheduleUpdate())
   model.on("_data_sources", () => connectSources(true))
   model.on("view_state", () => {
     if (syncingViewStateFromClient) {
@@ -903,6 +1059,8 @@ export function render({model, view, el}) {
       applyCamera(msg.view_state, msg.duration ?? 1000, {emit: true})
     } else if (msg.type === "fit_bounds") {
       applyFitBounds(msg.bounds, msg.padding ?? 40, msg.max_zoom ?? null, msg.duration ?? 0)
+    } else if (msg.type === "layer_msg") {
+      dispatchLayerMessage(msg)
     }
   })
   model.on("after_layout", () => resize())
@@ -914,6 +1072,7 @@ export function render({model, view, el}) {
       disconnectSource(cds)
     }
     connectedSources = []
+    channels.clear()
     dispose()
   })
 }
