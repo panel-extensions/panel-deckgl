@@ -17,6 +17,7 @@ Interactive [deck.gl](https://deck.gl/) and [PyDeck](https://deckgl.readthedocs.
 - Modern data backends: pandas DataFrames, Polars DataFrames, PyArrow Tables, GeoPandas `GeoDataFrame` / `__geo_interface__` objects, and zero-copy binary/columnar NumPy attribute buffers
 - Efficient incremental updates via `stream()` and `patch()` backed by Bokeh `ColumnDataSource`
 - Ahead-of-time compiled ESM bundle that works offline in `panel serve`, Jupyter notebooks, and `save(..., resources="inline")` exports
+- Custom deck.gl layer classes shipped by other packages via `DeckGL.register_layer_module()`, with a per-layer binary message channel to Python
 
 ## Installation
 
@@ -112,6 +113,46 @@ binary_layer = {
     "getRadius": 100,
 }
 ```
+
+## Custom Layers
+
+Packages can add their own deck.gl layers. A layer module's default export is a function that receives the bundle's deck.gl modules, so custom layers extend the same classes the pane renders with:
+
+```javascript
+// my_layers.js
+export default function (imports) {
+  const {CompositeLayer} = imports["@deck.gl/core"]
+  const {ScatterplotLayer} = imports["@deck.gl/layers"]
+
+  class HaloLayer extends CompositeLayer {
+    renderLayers() {
+      return new ScatterplotLayer(this.getSubLayerProps({id: "halo", data: this.props.data, getPosition: this.props.getPosition}))
+    }
+  }
+  HaloLayer.layerName = "HaloLayer"
+  return {classes: {HaloLayer}}
+}
+```
+
+```python
+from pathlib import Path
+
+DeckGL.register_layer_module("my-layers", Path(__file__).parent / "my_layers.js", layers=["HaloLayer"])
+
+pane = DeckGL({"layers": [{"@@type": "HaloLayer", "id": "halo", "data": df, "getPosition": "@@=[lng, lat]"}]})
+```
+
+Layers can talk to Python over a channel keyed by layer id. In the layer, `this.context.userData.panelChannel(this.id)` returns a channel with `send(msg, buffers)` and `onMessage((msg, buffers) => ...)`, and in Python:
+
+```python
+async def on_message(message):
+    image = await render(message.msg)
+    message.reply({"shape": image.shape}, [image])  # arrives as an ArrayBuffer
+
+pane.on_layer_msg("halo", on_message)
+```
+
+Buffers travel as binary websocket frames or comm buffers, never base64 encoded. See [Custom layers](docs/custom_layers.md) for the module contract, how modules are served offline and the messaging API.
 
 ## Development
 

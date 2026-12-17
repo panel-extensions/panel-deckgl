@@ -9,6 +9,7 @@ repo_name = "panel-extensions/panel-deckgl"
 edit_uri = "edit/main/docs/"
 nav = [
   {"Home" = "index.md"},
+  {"Custom layers" = "custom_layers.md"},
   {"Migrating from Panel" = "migration.md"},
   {"Reference" = "reference/panel_deckgl.md"},
   {"Releases" = "releases.md"}

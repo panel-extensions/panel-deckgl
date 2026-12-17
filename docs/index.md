@@ -17,6 +17,7 @@ Interactive [deck.gl](https://deck.gl/) and [PyDeck](https://deckgl.readthedocs.
 - Modern data backends: pandas DataFrames, Polars DataFrames, PyArrow Tables, GeoPandas `GeoDataFrame` / `__geo_interface__` objects, and binary NumPy layer attribute buffers
 - Efficient incremental layer updates via `stream()` and `patch()` backed by Bokeh `ColumnDataSource`
 - Ahead-of-time compiled ESM bundle that works offline in `panel serve`, Jupyter notebooks, and `save(..., resources="inline")` exports
+- [Custom layers](custom_layers.md) shipped by other packages via `DeckGL.register_layer_module()`, with a per-layer binary message channel to Python
 
 ## Installation
 

@@ -1,5 +1,10 @@
 # Releases
 
+## Unreleased
+
+- Added `DeckGL.register_layer_module()` and the `layer_modules` parameter to load ES modules that provide extra deck.gl layer classes. Module factories receive the bundle's own deck.gl, luma.gl and loaders.gl modules, and local module files work offline in `panel serve`, Jupyter and inline saves.
+- Added a per-layer message channel: layers call `context.userData.panelChannel(layerId)` to `send()` messages with binary buffers to Python handlers registered with `DeckGL.on_layer_msg()`, which can reply with `DeckGLLayerMessage.reply()`. `DeckGL.send_layer_msg()` pushes messages to a layer. Buffers are sent as binary frames without base64 encoding.
+
 ## 0.1.0
 
 - Initial standalone release ported from Panel core's `pn.pane.DeckGL`.
