@@ -16,10 +16,12 @@ Interactive [deck.gl](https://deck.gl/) and [PyDeck](https://deckgl.readthedocs.
 - Interaction callbacks via `on_click()` and `on_hover()` delivering `DeckGLClickEvent` and `DeckGLHoverEvent` objects with the picked datum
 - Modern data backends: pandas DataFrames, Polars DataFrames, PyArrow Tables, GeoPandas `GeoDataFrame` / `__geo_interface__` objects, and zero-copy binary/columnar NumPy attribute buffers
 - Efficient incremental updates via `stream()` and `patch()` backed by Bokeh `ColumnDataSource`
-- Ahead-of-time compiled ESM bundle that works offline in `panel serve`, Jupyter notebooks, and `save(..., resources="inline")` exports
+- Ahead-of-time compiled ESM bundle that works offline in `panel serve`, Jupyter with Panel's server extension or `pn.extension(inline=True)`, and `save(..., resources="inline")` exports, and loads from `cdn.holoviz.org` everywhere else (see [Loading the bundle](#loading-the-bundle))
 - Custom deck.gl layer classes shipped by other packages via `DeckGL.register_layer_module()`, with a per-layer binary message channel to Python
 
 ## Installation
+
+Install from PyPI with `pip`:
 
 ```bash
 pip install panel-deckgl
@@ -31,6 +33,17 @@ Optional extras:
 pip install "panel-deckgl[pydeck]"
 pip install "panel-deckgl[geopandas]"
 ```
+
+## Loading the bundle
+
+The compiled bundle contains deck.gl, loaders.gl and MapLibre GL and is several megabytes, so a page only embeds it when it has to work offline:
+
+- `panel serve` serves it from the installed package.
+- In Jupyter it is served by Panel's Jupyter server extension when that is available, and inlined with `pn.extension(inline=True)`.
+- `save(..., resources="inline")` embeds it, so the file works without network access.
+- Other notebook output and `save(..., resources="cdn")` files load it from `https://cdn.holoviz.org/panel-deckgl/v<version>/`.
+
+Development installs never use the CDN. Setting the `PANEL_DECKGL_CDN_ROOT` environment variable before importing `panel_deckgl` points released versions at a mirror instead.
 
 ## Quick Start
 
