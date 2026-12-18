@@ -82,14 +82,18 @@ def test_pydeck_pane_deck(document, comm):
     model = pane.get_root(document, comm=comm)
     assert isinstance(model, _BkReactiveESM)
     assert pane._models[model.ref["id"]][0] is model
-    expected = {
+    # Older pydeck releases emit a MapView with a controller; newer ones put controller and
+    # showError at the top level instead.
+    spec = dict(model.data._spec)
+    views = spec.pop("views", None)
+    controller = spec.pop("controller", None)
+    spec.pop("showError", None)
+    assert spec.pop("tooltip", True) is True
+    assert spec == {
         "mapProvider": "carto",
         "mapStyle": "https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json",
-        "views": [{"@@type": "MapView", "controller": True}],
     }
-    if "tooltip" in model.data._spec:
-        expected["tooltip"] = True
-    assert model.data._spec == expected
+    assert controller is True or views == [{"@@type": "MapView", "controller": True}]
     assert model.data.mapbox_api_key == deck.mapbox_key
     assert model.data.tooltips == deck._tooltip
 

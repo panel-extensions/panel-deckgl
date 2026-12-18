@@ -9,8 +9,8 @@ compile = { cmd = "python hatch_build.py", env = { PYTHONPATH = "./src:$PYTHONPA
 compile-dev = { cmd = "python hatch_build.py --build-dir build --watch", env = { PYTHONPATH = "./src:$PYTHONPATH" } }
 
 [dependencies]
-python = ">=3.10"
-panel = ">=1.6.2"
+python = ">=3.12"
+panel = ">=1.11"
 numpy = "*"
 packaging = "*"
 watchfiles = "*"
@@ -22,10 +22,6 @@ hatch-vcs = "*"
 nodejs = ">=18"
 esbuild = "*"
 
-[feature.py310.dependencies]
-python = "3.10.*"
-[feature.py311.dependencies]
-python = "3.11.*"
 [feature.py312.dependencies]
 python = "3.12.*"
 [feature.py313.dependencies]
@@ -33,8 +29,6 @@ python = "3.13.*"
 
 [environments]
 default = ["test"]
-py310 = ["py310", "test"]
-py311 = ["py311", "test"]
 py312 = ["py312", "test"]
 py313 = ["py313", "test"]
 test-ui = ["py312", "test", "test-ui"]
