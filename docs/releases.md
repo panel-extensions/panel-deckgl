@@ -1,6 +1,6 @@
 # Releases
 
-## 0.1.0 (YYYY-MM-DD)
+## 0.1.0 (2026-12-18)
 
 First release of the `DeckGL` pane as a standalone package, ported from Panel core's `pn.pane.DeckGL`. Requires Panel 1.11 or newer and Python 3.12 or newer.
 
