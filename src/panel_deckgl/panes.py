@@ -10,6 +10,7 @@ import importlib.util
 import json
 import math
 import os
+import re
 import sys
 import typing as t
 from collections import defaultdict
@@ -23,14 +24,16 @@ import param
 from bokeh.core.serialization import Serializer
 from bokeh.embed.bundle import extension_dirs
 from bokeh.models import ColumnDataSource
+from bokeh.settings import settings as _settings
 from panel.config import config
 from panel.custom import JSComponent
 from panel.io.document import hold, unlocked
 from panel.io.notebook import push
+from panel.io.resources import EXTENSION_CDN, notebook_extension_url
 from panel.io.state import set_curdoc, state
 from panel.models.esm import DataEvent, ESMEvent
 from panel.pane.base import Pane
-from panel.util import classproperty
+from panel.util import base_version, classproperty
 from panel.util.dataframe import is_dataframe, is_indexless, to_column_data
 
 from .__version import __version__
@@ -47,8 +50,25 @@ LOADERS_VERSION = "4.5.5"
 BASE_PATH = Path(__file__).parent
 DIST_PATH = BASE_PATH / "dist"
 MODELS_PATH = BASE_PATH / "models"
+BUNDLE_FILE = "panel-deckgl.bundle.js"
+MAPLIBRE_CSS_FILE = "css/maplibre-gl.css"
+
+# The versions the release tags v<X.Y.Z>, v<X.Y.Z>a<N>, v<X.Y.Z>b<N> and
+# v<X.Y.Z>rc<N> build, each uploaded to its own CDN directory. Comparing
+# with base_version alone would accept untagged builds like 0.0.post1.dev7,
+# which it returns unchanged.
+RELEASE_VERSION_RE = re.compile(r"\d+\.\d+\.\d+(?:(?:a|b|rc)\d+)?")
+IS_RELEASE = bool(RELEASE_VERSION_RE.fullmatch(__version__))
+
+CDN_ROOT = os.environ.get("PANEL_DECKGL_CDN_ROOT", "https://cdn.holoviz.org/panel-deckgl/v")
+CDN_BASE = f"{CDN_ROOT}{base_version(__version__)}"
+CDN_DIST = f"{CDN_BASE}/{BUNDLE_FILE}"
 
 extension_dirs["panel-deckgl"] = DIST_PATH
+if IS_RELEASE:
+    # Development builds have no matching CDN directory, so Panel must not
+    # fall back to one when the Jupyter server extension is unavailable.
+    EXTENSION_CDN[DIST_PATH] = CDN_BASE
 
 _STRETCH_WIDTH = ("stretch_width", "stretch_both", "scale_width", "scale_both")
 _STRETCH_HEIGHT = ("stretch_height", "stretch_both", "scale_height", "scale_both")
@@ -542,13 +562,11 @@ class DeckGL(JSComponent, Pane):
 
     _layer_modules = param.List(default=[], precedence=-1, doc="Layer modules the frontend loads.")
 
-    _bundle = DIST_PATH / "panel-deckgl.bundle.js"
+    _bundle = DIST_PATH / BUNDLE_FILE
 
     _esm = MODELS_PATH / "deckgl.js"
 
     _esm_shared = {"tooltips": MODELS_PATH / "tooltips.js"}
-
-    _stylesheets = [str(DIST_PATH / "css" / "maplibre-gl.css")]
 
     _importmap = {
         "imports": {
@@ -600,11 +618,42 @@ class DeckGL(JSComponent, Pane):
         return super()._esm_path(compiled or True)
 
     @classmethod
+    def _notebook_endpoint(cls) -> bool:
+        """
+        Whether notebook output loads the bundle from Panel's Jupyter server
+        extension rather than the CDN.
+        """
+        return not config.autoreload and notebook_extension_url("static/extensions/panel-deckgl/") is not None
+
+    @classmethod
+    def _bundle_from_cdn(cls, server: bool = False) -> bool:
+        """
+        Whether the bundle and the assets next to it load from the CDN
+        rather than from the server, the Jupyter server extension or inline.
+        """
+        if not IS_RELEASE or server or config.autoreload or cls._notebook_endpoint():
+            return False
+        resources = _settings.resources(default="server")
+        if resources == "cdn":
+            return True
+        return not (config.inline or resources == "inline")
+
+    @classproperty
+    def _stylesheets(cls) -> list[str]:
+        doc = state.curdoc
+        server = bool(doc and doc.session_context and doc.session_context.server_context)
+        if cls._bundle_from_cdn(server):
+            return [f"{CDN_BASE}/{MAPLIBRE_CSS_FILE}"]
+        return [str(DIST_PATH / MAPLIBRE_CSS_FILE)]
+
+    @classmethod
     def _render_esm(cls, compiled: bool | t.Literal["compiling"] = True, server: bool = False):
         esm_path = cls._esm_path(compiled=compiled)
         if esm_path is None:
             raise ValueError(f"{cls.__name__}._esm was found empty.")
         esm_file = Path(esm_path)
+        if compiled != "compiling" and cls._bundle_from_cdn(server):
+            return CDN_DIST
         if compiled != "compiling" and server:
             esm = ("" if state.rel_path else "./") + cls._component_resource_path(esm_file, compiled)
             if config.autoreload:
@@ -897,6 +946,10 @@ class DeckGL(JSComponent, Pane):
 
     def _get_properties(self, doc: Document | None) -> dict[str, t.Any]:
         props = super()._get_properties(doc)
+        if props.get("esm") == CDN_DIST:
+            # Panel only loads a bundle by URL in server sessions and from the
+            # Jupyter server extension, a bundle on the CDN has to opt in.
+            props.update(bundle="url", css_bundle=None, importmap={})
         transformed = self._transform_object(self.object)
         spec = transformed.pop("data")
         sources: list[ColumnDataSource] = []
