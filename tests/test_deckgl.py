@@ -7,7 +7,7 @@ import pytest
 
 try:
     import pydeck
-except Exception:
+except ImportError:
     pydeck = None
 
 pydeck_available = pytest.mark.skipif(pydeck is None, reason="requires pydeck")
@@ -105,6 +105,23 @@ def test_pydeck_pane_deck(document, comm):
 
     pane._cleanup(model)
     assert pane._models == {}
+
+
+@pydeck_available
+@pytest.mark.parametrize("tooltips", [False, {"points": {"text": "{name}"}}])
+def test_pydeck_pane_tooltips_override_deck_default(document, comm, tooltips):
+    pane = DeckGL(pydeck.Deck(), tooltips=tooltips)
+    model = pane.get_root(document, comm=comm)
+    assert model.data.tooltips == tooltips
+    pane.object = pydeck.Deck()
+    assert model.data.tooltips == tooltips
+
+
+def test_deckgl_does_not_change_input_views(document, comm):
+    view = {"@@type": "MapView", "width": None, "height": None}
+    model = DeckGL({"views": [view]}).get_root(document, comm=comm)
+    assert model.data._spec["views"] == [{"@@type": "MapView"}]
+    assert view == {"@@type": "MapView", "width": None, "height": None}
 
 
 def test_duck_typed_pydeck_transform(document, comm):
@@ -339,7 +356,7 @@ def test_pydeck_type_string_can_be_serialized_issue_5790(document, comm):
 
     model = pane.get_root(document, comm=comm)
     serializer.serialize(model)
-    assert Serializer._encoders.pop(pydeck.types.String)
+    assert pydeck.types.String in Serializer._encoders
 
 
 @pytest.mark.parametrize(

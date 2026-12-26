@@ -492,22 +492,18 @@ class DeckGL(BundledComponent, JSComponent, Pane):
     >>> DeckGL(some_deckgl_dict_or_pydeck_object, height=600)
     """
 
-    mapbox_api_key = param.String(default=None, doc="""
-        The MapBox API key if not supplied by a PyDeck object.""")
+    click_state = param.Dict(default={}, doc="""
+        Last click: coordinate, lngLat, index and, for a picked layer, its id in layer.""")
 
-    map_style = param.ClassSelector(default=None, class_=(str, dict), doc="""
-        Basemap style preset name (see `BASEMAPS`), MapLibre/Mapbox style URL,
-        or inline MapLibre style JSON dict. Overrides `mapStyle` in `object`.""")
+    configuration = param.String(default="", doc="""
+        JSON or JavaScript expression configuring the deck.gl JSONConverter.""")
+
+    hover_state = param.Dict(default={}, doc="""
+        Last hover: coordinate, lngLat, index and, for a picked layer, its id in layer.""")
 
     interleaved = param.Boolean(default=False, doc="""
         Render deck.gl layers inside the MapLibre GL WebGL context using
         MapboxOverlay so layers can interleave with basemap layers via `beforeId`.""")
-
-    tooltips = param.ClassSelector(default=True, class_=(bool, dict), doc="""
-        Whether to enable tooltips or a dict specifying tooltip formatting.""")
-
-    configuration = param.String(default="", doc="""
-        Custom configuration dictionary as a JSON/JS string.""")
 
     layer_modules = param.Dict(default={}, doc="""
         Extra layer modules for this pane, mapping a module name to a URL
@@ -515,20 +511,25 @@ class DeckGL(BundledComponent, JSComponent, Pane):
         registered with `DeckGL.register_layer_module` and override
         registered modules of the same name.""")
 
-    click_state = param.Dict(default={}, doc="""
-        Contains the last click event on the DeckGL plot.""")
+    map_style = param.ClassSelector(default=None, class_=(str, dict), doc="""
+        Basemap style preset name (see `BASEMAPS`), MapLibre/Mapbox style URL,
+        or inline MapLibre style JSON dict. Overrides `mapStyle` in `object`.""")
 
-    hover_state = param.Dict(default={}, doc="""
-        The current hover state of the DeckGL plot.""")
+    mapbox_api_key = param.String(default=None, doc="""
+        Access token for mapbox:// styles if the PyDeck object has no Mapbox key.""")
+
+    throttle = param.Dict(default={"view": 200, "hover": 200}, doc="""
+        Throttling timeout (in milliseconds) for view state and hover
+        events sent from the frontend.""")
+
+    tooltips = param.ClassSelector(default=True, class_=(bool, dict), doc="""
+        Use the PyDeck or default tooltip (True), disable it (False), or supply
+        a text or HTML template, optionally keyed by layer id or index.""")
 
     view_state = param.Dict(default={}, doc="""
         The current view state of the DeckGL plot. Assigning a dict with
         `longitude`, `latitude`, and optionally `zoom`, `pitch`, `bearing`
         moves the camera.""")
-
-    throttle = param.Dict(default={"view": 200, "hover": 200}, doc="""
-        Throttling timeout (in milliseconds) for view state and hover
-        events sent from the frontend.""")
 
     _spec = param.Dict(default={}, precedence=-1, doc="Top-level Deck.gl JSON specification.")
 
@@ -810,13 +811,9 @@ class DeckGL(BundledComponent, JSComponent, Pane):
         mapbox_api_key = data.pop("mapbox_key", "") or self.mapbox_api_key
         deck_widget = data.pop("deck_widget", None)
 
-        if isinstance(self.tooltips, dict) or deck_widget is None:
-            if "_tooltip" in data:
-                tooltip = data["_tooltip"]
-            else:
-                tooltip = self.tooltips
-        else:
-            tooltip = deck_widget.tooltip
+        tooltip = self.tooltips
+        if tooltip is True:
+            tooltip = deck_widget.tooltip if deck_widget is not None else data.get("_tooltip", True)
 
         if self.configuration:
             configuration = self.configuration
@@ -850,6 +847,8 @@ class DeckGL(BundledComponent, JSComponent, Pane):
             else:
                 data = dict(obj)
                 data["layers"] = [dict(layer) for layer in data.get("layers", [])]
+                if "views" in data:
+                    data["views"] = [dict(view) for view in data["views"]]
             mapbox_api_key = self.mapbox_api_key
             tooltip = self.tooltips
             configuration = self.configuration
@@ -874,26 +873,30 @@ class DeckGL(BundledComponent, JSComponent, Pane):
             "mapbox_api_key": mapbox_api_key or "",
         }
 
-    def _get_properties(self, doc: Document | None) -> dict[str, t.Any]:
-        props = super()._get_properties(doc)
+    def _deck_properties(self, doc: Document | None, sources: list[ColumnDataSource]) -> dict[str, t.Any]:
         transformed = self._transform_object(self.object)
         spec = transformed.pop("data")
-        sources: list[ColumnDataSource] = []
         self._update_sources(spec, sources)
         layers = spec.pop("layers", [])
         initial_view_state = spec.pop("initialViewState", {})
-        if not initial_view_state and self.view_state:
-            initial_view_state = dict(self.view_state)
 
-        data_model = props["data"]
-        data_model._spec = spec
-        data_model._layers = layers
-        data_model._initial_view_state = initial_view_state
-        data_model._data_sources = sources
-        data_model._layer_modules = self._resolve_layer_modules(spec, layers, doc)
-        data_model.tooltips = transformed["tooltip"]
-        data_model.configuration = transformed["configuration"]
-        data_model.mapbox_api_key = transformed["mapbox_api_key"]
+        return {
+            "_spec": spec,
+            "_layers": layers,
+            "_initial_view_state": initial_view_state,
+            "_data_sources": sources,
+            "_layer_modules": self._resolve_layer_modules(spec, layers, doc),
+            "tooltips": transformed["tooltip"],
+            "configuration": transformed["configuration"],
+            "mapbox_api_key": transformed["mapbox_api_key"],
+        }
+
+    def _get_properties(self, doc: Document | None) -> dict[str, t.Any]:
+        props = super()._get_properties(doc)
+        data = self._deck_properties(doc, [])
+        if not data["_initial_view_state"] and self.view_state:
+            data["_initial_view_state"] = dict(self.view_state)
+        props["data"].update(**data)
 
         sizing_mode = props.get("sizing_mode") or self.sizing_mode
         if props.get("width") is None and sizing_mode not in _STRETCH_WIDTH:
@@ -905,25 +908,9 @@ class DeckGL(BundledComponent, JSComponent, Pane):
     def _update(self, ref: str | None = None, model: Model | None = None) -> None:
         if model is None:
             return
-        transformed = self._transform_object(self.object)
-        spec = transformed.pop("data")
-        data_model = model.data  # type: ignore[attr-defined]
-        sources = list(data_model._data_sources)
-        self._update_sources(spec, sources)
-        layers = spec.pop("layers", [])
-        initial_view_state = spec.pop("initialViewState", {})
-
-        updates = {
-            "_spec": spec,
-            "_layers": layers,
-            "_initial_view_state": initial_view_state,
-            "_data_sources": sources,
-            "_layer_modules": self._resolve_layer_modules(spec, layers, model.document),
-            "tooltips": transformed["tooltip"],
-            "configuration": transformed["configuration"],
-            "mapbox_api_key": transformed["mapbox_api_key"],
-        }
         doc = model.document
+        data_model = model.data  # type: ignore[attr-defined]
+        updates = self._deck_properties(doc, list(data_model._data_sources))
         if doc is not None:
             with hold(doc):
                 data_model.update(**updates)
@@ -1025,27 +1012,21 @@ class DeckGL(BundledComponent, JSComponent, Pane):
             return
         msg_type = data.get("type")
         if msg_type == "click":
-            event = DeckGLClickEvent(
-                coordinate=data.get("coordinate"),
-                index=data.get("index", -1),
-                layer=data.get("layer"),
-                x=data.get("x"),
-                y=data.get("y"),
-                object=data.get("object"),
-            )
-            for click_cb in list(self._on_click_callbacks):
-                state.execute(partial(click_cb, event), schedule=False)
+            event_type, callbacks = DeckGLClickEvent, self._on_click_callbacks
         elif msg_type == "hover":
-            hover_event = DeckGLHoverEvent(
-                coordinate=data.get("coordinate"),
-                index=data.get("index", -1),
-                layer=data.get("layer"),
-                x=data.get("x"),
-                y=data.get("y"),
-                object=data.get("object"),
-            )
-            for hover_cb in list(self._on_hover_callbacks):
-                state.execute(partial(hover_cb, hover_event), schedule=False)
+            event_type, callbacks = DeckGLHoverEvent, self._on_hover_callbacks
+        else:
+            return
+        event = event_type(
+            coordinate=data.get("coordinate"),
+            index=data.get("index", -1),
+            layer=data.get("layer"),
+            x=data.get("x"),
+            y=data.get("y"),
+            object=data.get("object"),
+        )
+        for callback in list(callbacks):
+            state.execute(partial(callback, event), schedule=False)
 
     def on_click(self, callback: Callable[[DeckGLClickEvent], None]) -> None:
         """

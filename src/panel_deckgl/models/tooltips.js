@@ -1,9 +1,27 @@
-/*
-This file was adapted from https://github.com/uber/deck.gl/ (MIT license).
-*/
+/*!
+This file was adapted from https://github.com/uber/deck.gl/ the LICENSE
+below is preserved to comply with the original license.
 
-let lastPickedObject
-let lastTooltip
+Copyright (c) 2015 - 2017 Uber Technologies, Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+*/
 
 const DEFAULT_STYLE = {
   fontFamily: '"Helvetica Neue", Helvetica, Arial, sans-serif',
@@ -18,44 +36,31 @@ function isPlainObject(v) {
   return v != null && typeof v === "object" && !Array.isArray(v) && Object.getPrototypeOf(v) === Object.prototype
 }
 
-function getDiv() {
-  return document.createElement("div")
-}
-
 export function getTooltipDefault(pickedInfo) {
   if (!pickedInfo.picked) {
     return null
   }
-  if (pickedInfo.object === lastPickedObject) {
-    return lastTooltip
-  }
-  const tooltip = {
-    html: tabularize(pickedInfo.object),
-    style: DEFAULT_STYLE,
-  }
-  lastTooltip = tooltip
-  lastPickedObject = pickedInfo.object
-  return tooltip
+  return {html: tabularize(pickedInfo.object), style: DEFAULT_STYLE}
 }
 
 const EXCLUDES = new Set(["position", "index"])
 
 export function tabularize(json) {
-  const dataTable = getDiv()
+  const dataTable = document.createElement("div")
 
   for (const key in json) {
     if (EXCLUDES.has(key)) {
       continue
     }
-    const header = getDiv()
+    const header = document.createElement("div")
     header.className = "header"
     header.textContent = key
 
-    const valueElement = getDiv()
+    const valueElement = document.createElement("div")
     valueElement.className = "value"
     valueElement.textContent = toText(json[key])
 
-    const row = getDiv()
+    const row = document.createElement("div")
     setStyles(row, header, valueElement)
     row.appendChild(header)
     row.appendChild(valueElement)
@@ -111,16 +116,16 @@ export function toText(jsonValue) {
 }
 
 export function substituteIn(template, json) {
-  let output = template
-  for (const key in json) {
-    if (isPlainObject(json[key])) {
-      for (const subkey in json[key]) {
-        output = output.replace(`{${key}.${subkey}}`, json[key][subkey])
-      }
-    }
-    output = output.replace(`{${key}}`, json[key])
-  }
-  return output
+  // A replacement function keeps dollar signs literal and never expands data as a template.
+  return template.replace(/{([^{}]+)}/g, (match, key) => {
+    if (json == null) return match
+    if (Object.hasOwn(json, key)) return json[key]
+    const dot = key.indexOf(".")
+    if (dot === -1) return match
+    const parent = json[key.slice(0, dot)]
+    const child = key.slice(dot + 1)
+    return isPlainObject(parent) && Object.hasOwn(parent, child) ? parent[child] : match
+  })
 }
 
 export function makeTooltip(tooltips, layers) {

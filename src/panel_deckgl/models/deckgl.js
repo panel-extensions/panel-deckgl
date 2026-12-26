@@ -63,12 +63,14 @@ if (typeof window !== "undefined") {
   })
 }
 
-function debounce(fn, wait) {
+function debounce(fn, delay) {
   let timeout = null
-  return (...args) => {
+  const callback = (...args) => {
     clearTimeout(timeout)
-    timeout = setTimeout(() => fn(...args), wait)
+    timeout = setTimeout(() => fn(...args), delay())
   }
+  callback.cancel = () => clearTimeout(timeout)
+  return callback
 }
 
 function unavailableEl() {
@@ -407,7 +409,7 @@ export function render({model, view, el}) {
   let deck = null
   let overlay = null
   let map = null
-  let jsonConverter = createConverter()
+  let jsonConverter
   let connectedSources = []
   let destroyed = false
   let renderGeneration = 0
@@ -514,8 +516,10 @@ export function render({model, view, el}) {
     return true
   }
 
-  const viewTimeout = model.throttle?.view || 200
+  const viewTimeout = () => model.throttle?.view || 200
   const viewCb = debounce((vs) => emitViewState(buildViewStatePayload(vs)), viewTimeout)
+  const mapMoveCb = debounce(syncMapView, viewTimeout)
+  const hoverCb = debounce((event) => emitPick("hover", event), () => model.throttle?.hover || 100)
 
   const syncViewHandles = () => {
     if (view) {
@@ -567,43 +571,19 @@ export function render({model, view, el}) {
     }
   }
 
-  function onClickEvent(event) {
-    const clickState = {
-      coordinate: event.coordinate,
-      lngLat: event.coordinate,
-      index: event.index,
-    }
-    if (event.layer) {
-      clickState.layer = event.layer.id
-    }
-    model.click_state = clickState
-    model.send_msg({
-      type: "click",
-      coordinate: event.coordinate ? Array.from(event.coordinate) : null,
-      index: event.index ?? -1,
-      layer: event.layer?.id ?? null,
-      x: event.x ?? null,
-      y: event.y ?? null,
-      object: sanitizePickedObject(event.object),
-    })
-  }
-
-  function onHoverEvent(event) {
-    if (event.coordinate == null) {
+  function emitPick(type, event) {
+    const coordinate = event.coordinate ? Array.from(event.coordinate) : null
+    if (type === "hover" && coordinate == null) {
       return
     }
-    const hoverState = {
-      coordinate: event.coordinate,
-      lngLat: event.coordinate,
-      index: event.index,
-    }
+    const state = {coordinate, lngLat: coordinate, index: event.index}
     if (event.layer) {
-      hoverState.layer = event.layer.id
+      state.layer = event.layer.id
     }
-    model.hover_state = hoverState
+    model[`${type}_state`] = state
     model.send_msg({
-      type: "hover",
-      coordinate: Array.from(event.coordinate),
+      type,
+      coordinate,
       index: event.index ?? -1,
       layer: event.layer?.id ?? null,
       x: event.x ?? null,
@@ -720,15 +700,13 @@ export function render({model, view, el}) {
   }
 
   function convertSpec() {
-    const hoverTimeout = model.throttle?.hover || 100
-    const hoverCb = debounce((event) => onHoverEvent(event), hoverTimeout)
     const {layers, binaryDataByIndex} = resolveLayers()
     const props = jsonConverter.convert({
       ...(model._spec || {}),
       layers,
       initialViewState: model._initial_view_state || {},
-      onViewStateChange: (event) => syncViewState(event),
-      onClick: (event) => onClickEvent(event),
+      onViewStateChange: syncViewState,
+      onClick: (event) => emitPick("click", event),
       onHover: hoverCb,
     })
     props.userData = {...props.userData, panelChannel}
@@ -744,15 +722,13 @@ export function render({model, view, el}) {
   }
 
   function dispose() {
+    viewCb.cancel()
+    hoverCb.cancel()
+    mapMoveCb.cancel()
     if (overlay) {
-      try {
-        if (map) {
-          map.removeControl(overlay)
-        }
-        overlay.finalize()
-      } catch {
-        // Ignore teardown errors if the map was already disposed.
-      }
+      map.off("move", mapMoveCb)
+      map.off("moveend", syncMapView)
+      overlay.finalize()
       overlay = null
     }
     // finalize() leaves deck.gl's context alive until it is collected, and
@@ -797,6 +773,13 @@ export function render({model, view, el}) {
     }
   }
 
+  function syncMapView() {
+    mapMoveCb.cancel()
+    const vs = mapToViewState(map)
+    currentViewState = cleanViewState(vs)
+    emitViewState(vs)
+  }
+
   function attachInterleavedOverlay(targetMap, props, getTooltip) {
     const createdOverlay = new MapboxOverlay({
       interleaved: true,
@@ -804,23 +787,8 @@ export function render({model, view, el}) {
       onError: (error) => console.error(error),
     })
     targetMap.addControl(createdOverlay)
-    const mapMoveCb = debounce(() => {
-      if (destroyed || !map) {
-        return
-      }
-      const vs = mapToViewState(map)
-      currentViewState = cleanViewState(vs)
-      emitViewState(vs)
-    }, viewTimeout)
     targetMap.on("move", mapMoveCb)
-    targetMap.on("moveend", () => {
-      if (destroyed || !map) {
-        return
-      }
-      const vs = mapToViewState(map)
-      currentViewState = cleanViewState(vs)
-      emitViewState(vs)
-    })
+    targetMap.on("moveend", syncMapView)
     overlay = createdOverlay
     syncViewHandles()
   }
@@ -944,10 +912,6 @@ export function render({model, view, el}) {
   }
 
   function updateDeck({updateViewState = false} = {}) {
-    if (!deck && !overlay) {
-      buildDeck()
-      return
-    }
     const results = convertSpec()
     const getTooltip = makeTooltip(model.tooltips, results.layers)
     delete results.mapStyle
@@ -1052,10 +1016,8 @@ export function render({model, view, el}) {
   model.on(["mapbox_api_key", "tooltips", "configuration", "interleaved"], () =>
     scheduleUpdate({rebuild: true})
   )
-  model.on("_spec", () => scheduleUpdate())
+  model.on(["_spec", "_layers", "_layer_modules"], () => scheduleUpdate())
   model.on("_initial_view_state", () => scheduleUpdate({jumpViewState: model._initial_view_state}))
-  model.on("_layers", () => scheduleUpdate())
-  model.on("_layer_modules", () => scheduleUpdate())
   model.on("_data_sources", () => connectSources(true))
   model.on("view_state", () => {
     if (syncingViewStateFromClient) {
