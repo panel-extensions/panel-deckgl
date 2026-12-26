@@ -52,6 +52,7 @@ MAPLIBRE_CSS_FILE = "css/maplibre-gl.css"
 
 # 0.1.0 accepts a mirror prefix including the package name and trailing 'v'.
 _MIRROR = os.environ.get("PANEL_DECKGL_CDN_ROOT")
+ASSETS: Assets
 if _MIRROR:
     class _MirrorAssets(Assets):
         @property
@@ -829,8 +830,10 @@ class DeckGL(BundledComponent, JSComponent, Pane):
 
     def _process_param_change(self, params: dict[str, t.Any]) -> dict[str, t.Any]:
         props = super()._process_param_change(params)
-        if props.keys() & {"tooltips", "configuration", "mapbox_api_key"} and self.is_pydeck(self.object):
+        if self.object is not None and not isinstance(self.object, (str, dict)):
             self._apply_pydeck_defaults(self.object, props)
+        elif "mapbox_api_key" in props:
+            props["mapbox_api_key"] = props["mapbox_api_key"] or ""
         return props
 
     def _transform_deck_object(self, obj: t.Any):
@@ -1031,6 +1034,8 @@ class DeckGL(BundledComponent, JSComponent, Pane):
         if not isinstance(data, dict):
             return
         msg_type = data.get("type")
+        event_type: type[DeckGLClickEvent] | type[DeckGLHoverEvent]
+        callbacks: Sequence[t.Any]
         if msg_type == "click":
             event_type, callbacks = DeckGLClickEvent, self._on_click_callbacks
         elif msg_type == "hover":

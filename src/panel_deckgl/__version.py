@@ -4,7 +4,7 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 try:
-    from ._version import version as __version__
+    from ._version import version as __version__  # type: ignore[import-not-found]
 except ModuleNotFoundError:
     try:
         if not (Path(__file__).parents[2] / ".git").exists():

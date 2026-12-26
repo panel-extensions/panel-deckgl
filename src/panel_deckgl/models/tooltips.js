@@ -146,8 +146,8 @@ export function makeTooltip(tooltips, layers) {
       const id = layer?.id
       if (isMap) {
         layerTooltips.set(id, tooltips.has(id) ? tooltips.get(id) : tooltips.get(i))
-      } else {
-        layerTooltips.set(id, Object.hasOwn(tooltips, id) ? tooltips[id] : tooltips[i])
+      } else if (Object.hasOwn(tooltips, id)) {
+        layerTooltips.set(id, tooltips[id])
       }
     }
   }

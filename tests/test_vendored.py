@@ -71,7 +71,8 @@ try:
 finally:
     state.reset()
 """
+    env = {k: v for k, v in os.environ.items() if k not in ("BOKEH_RESOURCES", "PANEL_DECKGL_CDN_ROOT")}
     subprocess.run(
         [sys.executable, "-c", code, str(root.resolve() / "src")],
-        cwd=tmp_path, check=True, timeout=90, env={**os.environ, "PANEL_INLINE": "true"},
+        cwd=tmp_path, check=True, timeout=90, env={**env, "PANEL_INLINE": "true"},
     )

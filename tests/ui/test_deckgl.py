@@ -357,16 +357,17 @@ def test_deckgl_per_layer_tooltip_and_hover_state(page, tooltips, expected):
     assert not errors
 
 
-def test_deckgl_tooltip_index_does_not_match_numeric_layer_id(page):
-    """The tooltip for layer index 0 must not appear on another layer with id '0'."""
+@pytest.mark.parametrize(("key", "hovered"), [(0, "0"), ("0", "points")], ids=["index", "layer-id"])
+def test_deckgl_tooltip_index_and_numeric_layer_id_are_distinct(page, key, hovered):
+    """Index 0 is the first layer, while '0' is the layer with that id."""
     layer = _SCATTER_SPEC["layers"][0]
-    layers = [dict(layer, id="points"), dict(layer, id="0", pickable=True)]
-    pane = DeckGL(dict(_SCATTER_SPEC, layers=layers, mapStyle=None), tooltips={0: {"text": "Points"}})
+    layers = [dict(layer, id=id, pickable=id == hovered) for id in ("points", "0")]
+    pane = DeckGL(dict(_SCATTER_SPEC, layers=layers, mapStyle=None), tooltips={key: {"text": "Tooltip"}})
     serve_component(page, pane)
     _require_webgl2(page)
     wait_until(lambda: _red_pixels(page).any(), page, timeout=15000)
     page.locator(".deckgl").hover()
-    wait_until(lambda: pane.hover_state.get("layer") == "0", page)
+    wait_until(lambda: pane.hover_state.get("layer") == hovered, page)
     expect(page.locator(".deck-tooltip")).to_be_hidden()
 
 

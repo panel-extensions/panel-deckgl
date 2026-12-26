@@ -222,6 +222,19 @@ def test_duck_typed_pydeck_transform(document, comm):
     }
     assert transformed["data"]["views"] == [{"@@type": "MapView", "controller": True}]
 
+    pane.object = FakeDeck()
+    model = pane.get_root(document, comm=comm)
+    pane.tooltips = {"text": "Override"}
+    pane.tooltips = True
+    assert model.data.tooltips == {"text": "{name}"}
+
+
+def test_mapbox_api_key_cleared(document, comm):
+    pane = DeckGL({"layers": []}, mapbox_api_key="ABC")
+    model = pane.get_root(document, comm=comm)
+    pane.mapbox_api_key = None
+    assert model.data.mapbox_api_key == ""
+
 
 def test_deckgl_empty_constructor(document, comm):
     pane = DeckGL()
