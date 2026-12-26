@@ -129,47 +129,34 @@ export function substituteIn(template, json) {
 }
 
 export function makeTooltip(tooltips, layers) {
-  if (!tooltips) {
+  if (!tooltips) return null
+  // Bokeh decodes dictionaries with integer layer indices as Maps.
+  if (tooltips instanceof Map) tooltips = Object.fromEntries(tooltips)
+  if (tooltips === true || Object.keys(tooltips).length === 0) return getTooltipDefault
+
+  const perLayer = typeof tooltips.html !== "string" && typeof tooltips.text !== "string"
+  const layerTooltips = new Map()
+  if (perLayer) {
+    for (const [i, layer] of (layers ?? []).entries()) {
+      const id = layer?.id
+      layerTooltips.set(id, Object.hasOwn(tooltips, id) ? tooltips[id] : tooltips[i])
+    }
+  }
+
+  return (pickedInfo) => {
+    if (!pickedInfo.picked) return null
+
+    const tooltip = perLayer ? layerTooltips.get(pickedInfo.layer.id) : tooltips
+    if (!tooltip) return null
+    if (tooltip === true) return getTooltipDefault(pickedInfo)
+
+    const style = tooltip.style || DEFAULT_STYLE
+    if (typeof tooltip.html === "string") {
+      return {style, html: substituteIn(tooltip.html, pickedInfo.object)}
+    }
+    if (typeof tooltip.text === "string") {
+      return {style, text: substituteIn(tooltip.text, pickedInfo.object)}
+    }
     return null
   }
-
-  let perLayer = false
-  const layerTooltips = {}
-  for (let i = 0; i < (layers || []).length; i++) {
-    const layer = layers[i]
-    const layerId = layer?.id
-    if (typeof tooltips !== "boolean" && (i.toString() in tooltips || layerId in tooltips)) {
-      layerTooltips[layerId] = layerId in tooltips ? tooltips[layerId] : tooltips[i.toString()]
-      perLayer = true
-    }
-  }
-
-  if (tooltips.html || tooltips.text || perLayer) {
-    return (pickedInfo) => {
-      if (!pickedInfo.picked) {
-        return null
-      }
-
-      const tooltip = perLayer ? layerTooltips[pickedInfo.layer.id] : tooltips
-      if (tooltip == null) {
-        return null
-      } else if (typeof tooltip === "boolean") {
-        return tooltip ? getTooltipDefault(pickedInfo) : null
-      }
-
-      const formattedTooltip = {
-        style: tooltip.style || DEFAULT_STYLE,
-      }
-
-      if (tooltip.html) {
-        formattedTooltip.html = substituteIn(tooltip.html, pickedInfo.object)
-      } else {
-        formattedTooltip.text = substituteIn(tooltip.text, pickedInfo.object)
-      }
-
-      return formattedTooltip
-    }
-  }
-
-  return getTooltipDefault
 }

@@ -325,11 +325,21 @@ def test_deckgl_on_click_picks_object(page):
     assert not errors
 
 
-def test_deckgl_per_layer_tooltip_and_hover_state(page):
+@pytest.mark.parametrize(
+    ("tooltips", "expected"),
+    [
+        ({"points": {"text": "{properties.label}: {name}, {name}"}}, "{name}: A$&B, A$&B"),
+        ({0: {"text": "City: {name}"}}, "City: A$&B"),
+        ({0: False}, None),
+        ({"removed": {"text": "{name}"}}, None),
+        ({"points": {"style": {"color": "red"}}}, None),
+    ],
+    ids=["layer-id", "layer-index", "disabled-index", "unmatched", "style-only"],
+)
+def test_deckgl_per_layer_tooltip_and_hover_state(page, tooltips, expected):
     errors = _watch_errors(page)
     point = {"p": [6.2, 46.03], "name": "A$&B", "properties": {"label": "{name}"}}
     layer = dict(_SCATTER_SPEC["layers"][0], id="points", pickable=True, data=[point])
-    tooltips = {"points": {"text": "{properties.label}: {name}, {name}"}}
     pane = DeckGL(dict(_SCATTER_SPEC, layers=[layer], mapStyle=None), tooltips=tooltips)
     serve_component(page, pane)
     _require_webgl2(page)
@@ -338,7 +348,11 @@ def test_deckgl_per_layer_tooltip_and_hover_state(page):
     wait_until(lambda: pane.hover_state.get("layer") == "points", page)
     assert pane.hover_state["index"] == 0
     assert pane.hover_state["coordinate"] == pane.hover_state["lngLat"]
-    expect(page.locator(".deck-tooltip")).to_have_text("{name}: A$&B, A$&B")
+    tooltip = page.locator(".deck-tooltip")
+    if expected is None:
+        expect(tooltip).to_be_hidden()
+    else:
+        expect(tooltip).to_have_text(expected)
     assert not errors
 
 
