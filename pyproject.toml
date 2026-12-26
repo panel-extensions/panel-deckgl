@@ -16,6 +16,9 @@ artifacts = ["src/panel_deckgl/dist/**"]
 [tool.hatch.build.targets.wheel]
 packages = ["src/panel_deckgl"]
 
+[tool.hatch.build.hooks.vcs]
+version-file = "src/panel_deckgl/_version.py"
+
 [tool.hatch.build.hooks.custom]
 path = 'hatch_build.py'
 
@@ -76,6 +79,7 @@ dev = [
     "pydeck",
     "pytest",
     "pytest-asyncio",
+    "pytest-timeout",
     "pytest-rerunfailures",
     "pytest-xdist",
     "watchfiles",
