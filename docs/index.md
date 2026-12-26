@@ -2,14 +2,14 @@
 
 Interactive [deck.gl](https://deck.gl/) and [PyDeck](https://deckgl.readthedocs.io/) geospatial visualizations in [Panel](https://panel.holoviz.org/) apps and notebooks, powered by deck.gl 9 and MapLibre GL 5.
 
-`panel-deckgl` is the standalone home of the `DeckGL` pane that used to ship with Panel core.
+`panel-deckgl` provides a standalone `DeckGL` pane for Python 3.12+ and Panel 1.11+.
 
 ![DeckGL example](assets/DeckGL.webp)
 
 ## Features
 
 - Render deck.gl JSON specifications and `pydeck.Deck` objects with deck.gl 9 and `@loaders.gl`
-- Bundled offline MapLibre GL 5 basemaps with curated `BASEMAPS` presets (`carto-positron`, `carto-dark-matter`, `carto-voyager`, `openfreemap-liberty`, `osm`, `blank`, and more), any MapLibre style URL, or inline style JSON dicts
+- Bundled MapLibre GL 5 with `BASEMAPS` presets (`carto-positron`, `carto-dark-matter`, `carto-voyager`, `openfreemap-liberty`, `osm`, `blank`, and more), any MapLibre style URL, or inline style JSON dicts
 - Optional `interleaved=True` rendering via `@deck.gl/mapbox` `MapboxOverlay`, sharing MapLibre's WebGL context so deck.gl layers can interleave with basemap labels using `beforeId`
 - Lazy Mapbox GL JS loading when a `mapbox://` style is used with `mapbox_api_key`
 - Programmatic camera control with `fly_to()`, `fit_bounds()`, and writable `view_state`
@@ -43,7 +43,9 @@ The compiled bundle contains deck.gl, loaders.gl and MapLibre GL and is several 
 - `save(..., resources="inline")` embeds it, so the file works without network access.
 - Other notebook output and `save(..., resources="cdn")` files load it from `https://cdn.holoviz.org/panel-deckgl/v<version>/`.
 
-Development installs never use the CDN. Setting the `PANEL_DECKGL_CDN_ROOT` environment variable before importing `panel_deckgl` points released versions at a mirror instead.
+Development builds never use the CDN. To use a mirror for releases, set `PANEL_DECKGL_CDN_ROOT` before importing `panel_deckgl`. Include the package path and trailing `v`, for example `https://mirror.example.com/panel-deckgl/v`.
+
+The bundle includes the map renderer, not map tiles. Use `map_style="blank"` and local data for an offline example.
 
 ## Usage
 
@@ -89,5 +91,5 @@ pane.servable()
 
 Put the code in `app.py` and serve it with `panel serve app.py`, or run it in a notebook.
 
-The [reference notebook](https://github.com/panel-extensions/panel-deckgl/blob/main/examples/reference/DeckGL.ipynb) demonstrates every feature of the `DeckGL` pane.
+The [reference notebook](https://github.com/panel-extensions/panel-deckgl/blob/main/examples/reference/DeckGL.ipynb) shows how to move the camera, respond to clicks and stream data.
 Code written against `pn.pane.DeckGL` mostly needs an import change; see [Migrating from Panel](migration.md).

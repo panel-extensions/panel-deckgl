@@ -1,6 +1,6 @@
 # Migrating from Panel
 
-Panel used to include the `DeckGL` pane as `pn.pane.DeckGL`. It now lives in `panel-deckgl` with the same core API plus new camera, basemap, and data backend features.
+Panel 1.11 and 1.12 include `pn.pane.DeckGL`. To use the standalone pane on these versions, construct it explicitly. `pn.panel(deck)` may still select the built-in pane.
 
 ## Imports
 
@@ -13,6 +13,12 @@ from panel_deckgl import BASEMAPS, DeckGL, DeckGLClickEvent, DeckGLHoverEvent
 ## Extension
 
 `pn.extension("deckgl")` is no longer required. deck.gl 9, `@loaders.gl`, and MapLibre GL 5 are compiled ahead of time into `panel-deckgl`'s ESM bundle and loaded on demand the first time a `DeckGL` pane is rendered. Declaring `pn.extension("deckgl")` still works on Panel versions that discover extensions via the `panel.extensions` entry point.
+
+## PyDeck and pick events
+
+With `tooltips=True` (the default), a PyDeck object supplies its own tooltip. Use `tooltips=False` to turn it off or pass a dictionary to override it, for example `tooltips={"cities": {"text": "{city}"}}` for a layer with id `cities`. Templates can repeat a field or refer to a nested field such as `{properties.city}`.
+
+`click_state` and `hover_state` still contain `coordinate`, `lngLat` and `index`, plus `layer` when a layer was picked. Set `pickable=True` on the layer to identify the row. The picked object is available to `on_click` and `on_hover` callbacks as `event.object`.
 
 ## Basemap Changes
 
@@ -41,7 +47,7 @@ Code that inspected internal Bokeh model attributes directly should note that:
 - The initial view state lives at `model.data._initial_view_state` instead of `model.initialViewState`.
 - Layer `ColumnDataSource` instances live at `model.data._data_sources` instead of `model.data_sources`.
 - Synced parameters (`tooltips`, `mapbox_api_key`, `configuration`, `click_state`, `hover_state`, `view_state`, `throttle`, `interleaved`) live on `model.data.<param>` using their Python parameter names.
-- Global `window.deck` and `window.maplibregl` symbols are no longer injected on `window` because they are bundled as ES modules.
+- The ES module does not install `deck`, `maplibregl`, `loaders`, `h3` or `CartoLibrary` on `window`. Use [layer modules](custom_layers.md) to access the bundled libraries.
 
 ## New Capabilities
 
