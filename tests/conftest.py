@@ -2,7 +2,32 @@
 
 import pytest
 from panel.config import config
+from panel.io.resources import EXTENSION_CDN
 from panel.tests.conftest import comm, document, server_cleanup, server_document  # noqa: F401
+
+from panel_deckgl import DeckGL
+from panel_deckgl._bundle import Assets
+from panel_deckgl.panes import DIST_PATH
+
+
+@pytest.fixture
+def bundle_version(monkeypatch):
+    """Set both the component version and Panel's stylesheet registry independently of the checkout."""
+    def configure(version):
+        monkeypatch.setitem(EXTENSION_CDN, DIST_PATH, "")
+        del EXTENSION_CDN[DIST_PATH]
+        assets = Assets("panel-deckgl", DIST_PATH, version)
+        monkeypatch.setattr(DeckGL, "_assets", assets)
+        return assets
+    return configure
+
+
+@pytest.fixture
+def release(bundle_version, monkeypatch):
+    monkeypatch.setenv("PANEL_INLINE", "false")
+    monkeypatch.setattr(config, "autoreload", False)
+    return bundle_version("0.1.0")
+
 
 optional_markers = {
     "ui": {
