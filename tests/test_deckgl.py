@@ -108,6 +108,39 @@ def test_pydeck_pane_deck(document, comm):
 
 
 @pydeck_available
+@pytest.mark.parametrize("server", [False, True], ids=["comm", "held-server"])
+def test_pydeck_settings_do_not_carry_over(document, comm, monkeypatch, server):
+    """Deck settings belong to the current object, not the pane's defaults."""
+    monkeypatch.setattr(pydeck.settings, "configuration", '{"id": 1}')
+    pane = DeckGL(pydeck.Deck(tooltip={"text": "A"}, api_keys={"mapbox": "first"}))
+    if server:
+        pane.server_doc(document)
+        model = document.roots[0]
+    else:
+        model = pane.get_root(document, comm=comm)
+
+    for tooltip, key, configuration in [({"text": "B"}, "second", '{"id": 2}'), (False, None, "")]:
+        monkeypatch.setattr(pydeck.settings, "configuration", configuration)
+        layer = pydeck.Layer("ScatterplotLayer", data=[{"x": 1}])
+        deck = pydeck.Deck(layers=[layer], tooltip=tooltip)
+        deck.mapbox_key = key
+        if server:
+            document.hold()
+        pane.object = deck
+        if server:
+            document.unhold()
+
+        assert model.data.tooltips == tooltip
+        assert model.data.mapbox_api_key == (key or "")
+        assert model.data.configuration == configuration
+        assert len(model.data._data_sources) == 1
+        assert pane._data_sources == []
+        assert pane.tooltips is True
+        assert pane.mapbox_api_key is None
+        assert pane.configuration == ""
+
+
+@pydeck_available
 @pytest.mark.parametrize("tooltips", [False, {"points": {"text": "{name}"}}])
 def test_pydeck_pane_tooltips_override_deck_default(document, comm, tooltips):
     pane = DeckGL(pydeck.Deck(), tooltips=tooltips)

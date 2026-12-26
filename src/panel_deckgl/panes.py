@@ -594,6 +594,11 @@ class DeckGL(BundledComponent, JSComponent, Pane):
         if hover_handler is not None:
             self.on_hover(hover_handler)
 
+    @property
+    def _linked_properties(self) -> tuple[str, ...]:
+        # Deck-derived model values must not become overrides on the pane.
+        return ("click_state", "hover_state", "view_state")
+
     @classproperty
     def _stylesheets(cls) -> list[str]:
         return [cls._assets.url(MAPLIBRE_CSS_FILE)]
