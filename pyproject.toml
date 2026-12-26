@@ -8,7 +8,7 @@ requires = [
 build-backend = "hatchling.build"
 
 [tool.setuptools_scm]
-version_scheme = "post-release"
+version_scheme = "no-guess-dev"
 
 [tool.hatch.build]
 artifacts = ["src/panel_deckgl/dist/**"]

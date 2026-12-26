@@ -30,23 +30,48 @@ def test_vendored_wheel(tmp_path):
         archive.extractall(tmp_path / "hostpkg" / "_vendor", [name for name in archive.namelist() if name.startswith("panel_deckgl/")])
 
     code = """
+import sys
+from importlib.metadata import PackageNotFoundError
 from pathlib import Path
 from urllib.parse import urljoin
 from urllib.request import urlopen
+
+class BlockStandalone:
+    def find_spec(self, fullname, path, target=None):
+        if fullname == 'panel_deckgl':
+            raise ModuleNotFoundError(fullname)
+
+    def find_distributions(self, context):
+        if context.name in ('panel-deckgl', 'panel_deckgl'):
+            raise PackageNotFoundError(context.name)
+        return ()
+
+sys.path[:] = [p for p in sys.path if Path(p).resolve() != Path(sys.argv[1])]
+sys.meta_path.insert(0, BlockStandalone())
 
 from panel import state
 from panel.tests.util import serve_and_wait
 from hostpkg._vendor.panel_deckgl import DeckGL, __version__
 
 assert __version__ == '2.3.4rc5', __version__
-bundle = Path('hostpkg/_vendor/panel_deckgl/dist/panel-deckgl.bundle.js').resolve()
+dist = Path('hostpkg/_vendor/panel_deckgl/dist').resolve()
+bundle = dist / 'panel-deckgl.bundle.js'
+css = dist / 'css/maplibre-gl.css'
 assert DeckGL._bundle_path == bundle
+assert DeckGL._stylesheets == [str(css)]
 try:
     port = serve_and_wait(DeckGL({'layers': []}))
-    url = urljoin(f'http://127.0.0.1:{port}/', DeckGL._render_esm(server=True))
-    with urlopen(url, timeout=10) as response:
-        assert response.read() == bundle.read_bytes()
+    for path, asset in [
+        (DeckGL._render_esm(server=True), bundle),
+        ('static/extensions/panel-deckgl/css/maplibre-gl.css', css),
+    ]:
+        with urlopen(urljoin(f'http://127.0.0.1:{port}/', path), timeout=10) as response:
+            assert response.read() == asset.read_bytes()
+    assert 'panel_deckgl' not in sys.modules
 finally:
     state.reset()
 """
-    subprocess.run([sys.executable, "-c", code], cwd=tmp_path, check=True, timeout=90)
+    subprocess.run(
+        [sys.executable, "-c", code, str(root.resolve() / "src")],
+        cwd=tmp_path, check=True, timeout=90, env={**os.environ, "PANEL_INLINE": "true"},
+    )
