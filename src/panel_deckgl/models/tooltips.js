@@ -130,23 +130,32 @@ export function substituteIn(template, json) {
 
 export function makeTooltip(tooltips, layers) {
   if (!tooltips) return null
-  // Bokeh decodes dictionaries with integer layer indices as Maps.
-  if (tooltips instanceof Map) tooltips = Object.fromEntries(tooltips)
-  if (tooltips === true || Object.keys(tooltips).length === 0) return getTooltipDefault
+  if (tooltips === true) return getTooltipDefault
 
-  const perLayer = typeof tooltips.html !== "string" && typeof tooltips.text !== "string"
+  // Bokeh uses Maps for integer indices. Keep index 0 distinct from layer id "0".
+  const isMap = tooltips instanceof Map
+  if ((isMap ? tooltips.size : Object.keys(tooltips).length) === 0) return getTooltipDefault
+
+  const template = isMap ? {
+    html: tooltips.get("html"), text: tooltips.get("text"), style: tooltips.get("style"),
+  } : tooltips
+  const perLayer = typeof template.html !== "string" && typeof template.text !== "string"
   const layerTooltips = new Map()
   if (perLayer) {
     for (const [i, layer] of (layers ?? []).entries()) {
       const id = layer?.id
-      layerTooltips.set(id, Object.hasOwn(tooltips, id) ? tooltips[id] : tooltips[i])
+      if (isMap) {
+        layerTooltips.set(id, tooltips.has(id) ? tooltips.get(id) : tooltips.get(i))
+      } else {
+        layerTooltips.set(id, Object.hasOwn(tooltips, id) ? tooltips[id] : tooltips[i])
+      }
     }
   }
 
   return (pickedInfo) => {
     if (!pickedInfo.picked) return null
 
-    const tooltip = perLayer ? layerTooltips.get(pickedInfo.layer.id) : tooltips
+    const tooltip = perLayer ? layerTooltips.get(pickedInfo.layer.id) : template
     if (!tooltip) return null
     if (tooltip === true) return getTooltipDefault(pickedInfo)
 
