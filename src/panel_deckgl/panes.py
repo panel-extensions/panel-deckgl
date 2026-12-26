@@ -811,23 +811,36 @@ class DeckGL(BundledComponent, JSComponent, Pane):
         Serializer._encoders[Function] = pydeck_function_encoder
         cls._pydeck_encoders_are_added = True
 
+    @staticmethod
+    def _apply_pydeck_defaults(obj: t.Any, props: dict[str, t.Any]) -> None:
+        widget = getattr(obj, "deck_widget", None)
+        if props.get("tooltips") is True:
+            props["tooltips"] = widget.tooltip if widget is not None else getattr(obj, "_tooltip", True)
+        if props.get("configuration") == "":
+            if widget is not None:
+                props["configuration"] = widget.configuration or ""
+            else:
+                import pydeck as pdk
+
+                props["configuration"] = pdk.settings.configuration or ""
+        if "mapbox_api_key" in props and props["mapbox_api_key"] is None:
+            props["mapbox_api_key"] = getattr(obj, "mapbox_key", None) or ""
+
+    def _process_param_change(self, params: dict[str, t.Any]) -> dict[str, t.Any]:
+        props = super()._process_param_change(params)
+        if props.keys() & {"tooltips", "configuration", "mapbox_api_key"} and self.is_pydeck(self.object):
+            self._apply_pydeck_defaults(self.object, props)
+        return props
+
     def _transform_deck_object(self, obj: t.Any):
         data = dict(obj.__dict__)
-        mapbox_api_key = data.pop("mapbox_key", "") or self.mapbox_api_key
-        deck_widget = data.pop("deck_widget", None)
-
-        tooltip = self.tooltips
-        if tooltip is True:
-            tooltip = deck_widget.tooltip if deck_widget is not None else data.get("_tooltip", True)
-
-        if self.configuration:
-            configuration = self.configuration
-        elif deck_widget:
-            configuration = deck_widget.configuration or ""
-        else:
-            import pydeck as pdk
-
-            configuration = pdk.settings.configuration or ""
+        data.pop("deck_widget", None)
+        settings = {
+            "tooltips": self.tooltips,
+            "configuration": self.configuration,
+            "mapbox_api_key": data.pop("mapbox_key", None) or self.mapbox_api_key,
+        }
+        self._apply_pydeck_defaults(obj, settings)
 
         data = {k: v for k, v in recurse_data(data).items() if v is not None}
 
@@ -838,7 +851,7 @@ class DeckGL(BundledComponent, JSComponent, Pane):
 
         self._add_pydeck_encoders()
 
-        return data, tooltip, configuration, mapbox_api_key
+        return data, settings["tooltips"], settings["configuration"], settings["mapbox_api_key"]
 
     def _transform_object(self, obj: t.Any) -> dict[str, t.Any]:
         if obj is None:

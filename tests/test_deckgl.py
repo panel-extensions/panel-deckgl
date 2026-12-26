@@ -150,6 +150,26 @@ def test_pydeck_pane_tooltips_override_deck_default(document, comm, tooltips):
     assert model.data.tooltips == tooltips
 
 
+@pydeck_available
+@pytest.mark.parametrize(
+    ("name", "override", "default", "expected"),
+    [
+        ("tooltips", False, True, {"text": "A"}),
+        ("configuration", '{"id": 2}', "", '{"id": 1}'),
+        ("mapbox_api_key", "second", None, "first"),
+    ],
+)
+def test_reset_pane_setting_restores_pydeck_value(document, comm, monkeypatch, name, override, default, expected):
+    monkeypatch.setattr(pydeck.settings, "configuration", '{"id": 1}')
+    pane = DeckGL(pydeck.Deck(tooltip={"text": "A"}, api_keys={"mapbox": "first"}))
+    model = pane.get_root(document, comm=comm)
+    setattr(pane, name, override)
+    assert getattr(model.data, name) == override
+    setattr(pane, name, default)
+    assert getattr(model.data, name) == expected
+    assert getattr(pane, name) == default
+
+
 def test_deckgl_does_not_change_input_views(document, comm):
     view = {"@@type": "MapView", "width": None, "height": None}
     model = DeckGL({"views": [view]}).get_root(document, comm=comm)
