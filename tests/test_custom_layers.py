@@ -128,6 +128,7 @@ def test_extension_dir_module_served_by_url(module_file):
 def jupyter_endpoint(monkeypatch):
     import panel.io.resources as resources
 
+    monkeypatch.setenv("PANEL_INLINE", "false")
     monkeypatch.setattr(resources, "NOTEBOOK_RESOURCES", True)
     monkeypatch.setattr(resources, "jupyter_endpoint_available", lambda: True)
     monkeypatch.setattr(resources, "jupyter_endpoint_root", lambda: "http://localhost:8888/panel-preview/")

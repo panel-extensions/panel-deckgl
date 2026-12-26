@@ -326,8 +326,11 @@ def test_deckgl_on_click_picks_object(page):
 
 
 def test_deckgl_per_layer_tooltip_and_hover_state(page):
-    layer = dict(_SCATTER_SPEC["layers"][0], id="points", pickable=True, data=[{"p": [6.2, 46.03], "name": "A$&B"}])
-    pane = DeckGL(dict(_SCATTER_SPEC, layers=[layer], mapStyle=None), tooltips={"points": {"text": "{name}: {name}"}})
+    errors = _watch_errors(page)
+    point = {"p": [6.2, 46.03], "name": "A$&B", "properties": {"label": "{name}"}}
+    layer = dict(_SCATTER_SPEC["layers"][0], id="points", pickable=True, data=[point])
+    tooltips = {"points": {"text": "{properties.label}: {name}, {name}"}}
+    pane = DeckGL(dict(_SCATTER_SPEC, layers=[layer], mapStyle=None), tooltips=tooltips)
     serve_component(page, pane)
     _require_webgl2(page)
     wait_until(lambda: _red_pixels(page).any(), page, timeout=15000)
@@ -335,11 +338,13 @@ def test_deckgl_per_layer_tooltip_and_hover_state(page):
     wait_until(lambda: pane.hover_state.get("layer") == "points", page)
     assert pane.hover_state["index"] == 0
     assert pane.hover_state["coordinate"] == pane.hover_state["lngLat"]
-    expect(page.locator(".deck-tooltip")).to_have_text("A$&B: A$&B")
+    expect(page.locator(".deck-tooltip")).to_have_text("{name}: A$&B, A$&B")
+    assert not errors
 
 
 @pytest.mark.parametrize("interleaved", [False, True])
 def test_deckgl_remove_releases_contexts_and_pending_hover(page, interleaved):
+    errors = _watch_errors(page)
     page.add_init_script(_COUNT_CONTEXTS)
     page.add_init_script("""
       const schedule = window.setTimeout
@@ -372,6 +377,7 @@ def test_deckgl_remove_releases_contexts_and_pending_hover(page, interleaved):
     expect(page.locator(".deckgl")).to_have_count(0)
     assert page.evaluate(_LIVE_CONTEXTS) == 0
     assert page.evaluate("() => window.hoverTimers.size") == 0
+    assert not errors
 
 
 def test_deckgl_camera_fly_to_fit_bounds_and_writable_view_state(page):
