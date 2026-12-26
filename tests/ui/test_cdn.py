@@ -2,12 +2,13 @@ import pytest
 
 pytest.importorskip("playwright")
 
-from panel.config import config
-from panel.tests.util import wait_until
+from bokeh.resources import CDN, Resources
+from panel.tests.util import CDN_DIST_PATTERN, serve_local_dist, wait_until
 
-from panel_deckgl import DeckGL, panes
-from panel_deckgl.panes import CDN_BASE, CDN_DIST, DIST_PATH
+from panel_deckgl import DeckGL
+from panel_deckgl.panes import DIST_PATH
 
+from ..test_cdn import CDN_BASE, CDN_DIST
 from .test_deckgl import _red_pixels, _require_webgl2, _watch_errors
 
 pytestmark = pytest.mark.ui
@@ -30,13 +31,6 @@ SPEC = {
 CONTENT_TYPES = {".js": "text/javascript", ".css": "text/css"}
 
 
-@pytest.fixture
-def release(monkeypatch):
-    monkeypatch.setattr(panes, "IS_RELEASE", True)
-    monkeypatch.setenv("PANEL_INLINE", "false")
-    monkeypatch.setattr(config, "autoreload", False)
-
-
 def _serve_cdn_from_dist(page):
     """Answer requests to the CDN directory of this version with the local dist files."""
     requested = []
@@ -55,6 +49,11 @@ def _serve_cdn_from_dist(page):
             headers={"Content-Type": CONTENT_TYPES[path.suffix], "Access-Control-Allow-Origin": "*"},
         )
 
+    page.route("https://**", lambda route: route.abort())
+    page.route(CDN_DIST_PATTERN, serve_local_dist)
+    for url, path in zip(CDN.js_files, Resources(mode="absolute").js_files):
+        if url.startswith("https://cdn.bokeh.org/"):
+            page.route(url, lambda route, request, path=path: route.fulfill(path=path, content_type="text/javascript"))
     page.route(f"{CDN_BASE}/**", handle)
     return requested
 

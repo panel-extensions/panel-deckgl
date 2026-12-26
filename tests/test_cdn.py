@@ -7,22 +7,25 @@ from pathlib import Path
 
 import pytest
 from panel.config import config
+from panel.io.resources import EXTENSION_CDN
 
-from panel_deckgl import DeckGL, panes
-from panel_deckgl.panes import CDN_BASE, CDN_DIST, DIST_PATH, MAPLIBRE_CSS_FILE
+from panel_deckgl import DeckGL
+from panel_deckgl.panes import DIST_PATH, MAPLIBRE_CSS_FILE
 
 from .test_custom_layers import MODULE_SOURCE, dist_package, jupyter_endpoint, module_file  # noqa: F401
 
 BUILD_WORKFLOW = Path(__file__).parent.parent / ".github" / "workflows" / "build.yml"
 
+CDN_BASE = "https://cdn.holoviz.org/panel-deckgl/v0.1.0"
+CDN_DIST = f"{CDN_BASE}/panel-deckgl.bundle.js"
 CDN_CSS = f"{CDN_BASE}/{MAPLIBRE_CSS_FILE}"
 
 SPEC = {"layers": [{"@@type": "ScatterplotLayer", "id": "points", "data": [{"p": [0, 0]}], "getPosition": "@@=p"}]}
 
 
 @pytest.fixture
-def release(monkeypatch):
-    monkeypatch.setattr(panes, "IS_RELEASE", True)
+def dev(bundle_version):
+    return bundle_version("0.1.0.post1.dev2+g1234567")
 
 
 @pytest.fixture(autouse=True)
@@ -42,11 +45,11 @@ def _uses_cdn(model):
     return model.esm == CDN_DIST
 
 
-def test_dev_version_notebook_inlines_bundle(document, comm):
+def test_dev_version_notebook_inlines_bundle(dev, document, comm):
     model = DeckGL(SPEC).get_root(document, comm=comm)
     assert not _uses_cdn(model)
     assert model.bundle not in (None, "url")
-    assert CDN_BASE not in json.dumps(_stylesheet_urls(model))
+    assert dev.cdn not in json.dumps(_stylesheet_urls(model))
 
 
 def test_release_notebook_loads_bundle_from_cdn(release, document, comm):
@@ -68,19 +71,23 @@ def test_release_notebook_inline_inlines_bundle(release, document, comm, monkeyp
 
 def test_release_autoreload_does_not_use_cdn(release, document, comm, monkeypatch):
     monkeypatch.setattr(config, "autoreload", True)
-    assert not DeckGL._bundle_from_cdn()
+    assert not release.use_cdn()
     assert DeckGL._stylesheets == [str(DIST_PATH / MAPLIBRE_CSS_FILE)]
     assert DeckGL._render_esm(compiled=True) != CDN_DIST
 
 
-def test_release_jupyter_endpoint_serves_bundle(release, jupyter_endpoint, document, comm):  # noqa: F811
+@pytest.mark.parametrize("version", ["0.1.0", "0.1.0.dev1"])
+def test_jupyter_endpoint_serves_bundle(bundle_version, version, jupyter_endpoint, document, comm):  # noqa: F811
+    bundle_version(version)
     model = DeckGL(SPEC).get_root(document, comm=comm)
     assert model.bundle == "url"
     assert model.esm.startswith("http://localhost:8888/panel-preview/static/extensions/panel-deckgl/panel-deckgl.bundle.js?")
     assert CDN_CSS not in _stylesheet_urls(model)
 
 
-def test_release_server_serves_local_bundle(release, server_document):
+@pytest.mark.parametrize("version", ["0.1.0", "0.1.0.dev1"])
+def test_server_serves_local_bundle(bundle_version, version, server_document):
+    bundle_version(version)
     model = DeckGL(SPEC).get_root(server_document)
     assert model.bundle == "url"
     assert model.esm.startswith("./static/extensions/panel-deckgl/panel-deckgl.bundle.js?")
@@ -118,11 +125,12 @@ def test_release_save_inline_embeds_bundle(release, tmp_path):
     assert "maplibregl-map" in html
 
 
-def test_dev_save_cdn_embeds_bundle(tmp_path):
-    out = tmp_path / "cdn.html"
-    DeckGL(SPEC).save(str(out), resources="cdn")
+@pytest.mark.parametrize("mode", ["inline", "cdn"])
+def test_dev_save_embeds_bundle(dev, tmp_path, mode):
+    out = tmp_path / "dev.html"
+    DeckGL(SPEC).save(str(out), resources=mode)
     html = out.read_text(encoding="utf-8")
-    assert CDN_BASE not in html
+    assert dev.cdn not in html
     assert "maplibregl-map" in html
 
 
@@ -160,43 +168,17 @@ def _tag_patterns():
     text = BUILD_WORKFLOW.read_text(encoding="utf-8")
     globs = re.findall(r'^\s+- "(v[^"]+)"$', text.split("tags:", 1)[1].split("\n\n", 1)[0], re.MULTILINE)
     assert globs
-    return [re.compile(glob.replace(".", r"\.").replace("[0-9]+", "[0-9]+")) for glob in globs]
-
-
-def _module_constants(version, cdn_root=None):
-    """Import panel_deckgl in a fresh interpreter as if it had the given version."""
-    code = f"""
-import json, sys, types
-module = types.ModuleType("panel_deckgl.__version")
-module.__version__ = {version!r}
-sys.modules["panel_deckgl.__version"] = module
-from panel.io.resources import EXTENSION_CDN
-from panel_deckgl import panes
-print(json.dumps({{
-    "is_release": panes.IS_RELEASE,
-    "cdn_base": panes.CDN_BASE,
-    "cdn_dist": panes.CDN_DIST,
-    "extension_cdn": EXTENSION_CDN.get(panes.DIST_PATH),
-}}))
-"""
-    env = dict(os.environ)
-    env.pop("PANEL_DECKGL_CDN_ROOT", None)
-    if cdn_root:
-        env["PANEL_DECKGL_CDN_ROOT"] = cdn_root
-    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, check=True)
-    return json.loads(out.stdout.strip().splitlines()[-1])
+    return [re.compile(glob.replace(".", r"\.")) for glob in globs]
 
 
 @pytest.mark.parametrize("version", ["0.1.0", "0.1.0a1", "0.1.0b2", "0.1.0rc1", "1.10.12"])
-def test_release_version_cdn_directory_matches_tag(version):
+def test_release_version_cdn_directory_matches_tag(bundle_version, version):
     tag = f"v{version}"
     assert any(pattern.fullmatch(tag) for pattern in _tag_patterns())
-    constants = _module_constants(version)
-    # publish_cdn syncs the cdn artifact to s3://cdn.holoviz.org/panel-deckgl/<tag>/
-    assert constants["is_release"]
-    assert constants["cdn_base"] == f"https://cdn.holoviz.org/panel-deckgl/{tag}"
-    assert constants["cdn_dist"] == f"https://cdn.holoviz.org/panel-deckgl/{tag}/panel-deckgl.bundle.js"
-    assert constants["extension_cdn"] == constants["cdn_base"]
+    assets = bundle_version(version)
+    assert assets.is_release
+    assert assets.cdn == f"https://cdn.holoviz.org/panel-deckgl/{tag}"
+    assert EXTENSION_CDN[DIST_PATH] == assets.cdn
 
 
 @pytest.mark.parametrize("version", [
@@ -207,13 +189,26 @@ def test_release_version_cdn_directory_matches_tag(version):
     "0.1.1.dev0",
     "0.0.0+unknown",
 ])
-def test_dev_version_never_uses_cdn(version):
-    constants = _module_constants(version)
-    assert not constants["is_release"]
-    assert constants["extension_cdn"] is None
+def test_dev_version_never_uses_cdn(bundle_version, version):
+    assert not bundle_version(version).is_release
+    assert DIST_PATH not in EXTENSION_CDN
 
 
 def test_cdn_root_override():
-    constants = _module_constants("0.1.0", cdn_root="https://mirror.example.com/panel-deckgl/v")
-    assert constants["cdn_dist"] == "https://mirror.example.com/panel-deckgl/v0.1.0/panel-deckgl.bundle.js"
-    assert constants["extension_cdn"] == "https://mirror.example.com/panel-deckgl/v0.1.0"
+    code = """
+import sys, types
+module = types.ModuleType("panel_deckgl.__version")
+module.__version__ = "0.1.0"
+sys.modules[module.__name__] = module
+from panel.io.resources import EXTENSION_CDN
+from pyviz_comms import Comm
+from panel_deckgl.panes import ASSETS, DeckGL
+assert ASSETS.cdn == "https://mirror.example.com/panel-deckgl/v0.1.0"
+assert EXTENSION_CDN[ASSETS.dist] == ASSETS.cdn
+model = DeckGL().get_root(comm=Comm())
+assert model.bundle == "url"
+assert model.esm == f"{ASSETS.cdn}/panel-deckgl.bundle.js"
+assert f"{ASSETS.cdn}/css/maplibre-gl.css" in [getattr(s, "url", s) for s in model.stylesheets]
+"""
+    env = {**os.environ, "PANEL_DECKGL_CDN_ROOT": "https://mirror.example.com/panel-deckgl/v"}
+    subprocess.run([sys.executable, "-c", code], env=env, check=True)

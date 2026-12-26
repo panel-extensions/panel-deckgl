@@ -91,3 +91,4 @@ ui_screenshots/
 Thumbs.db
 
 .pixi
+src/panel_deckgl/_version.py

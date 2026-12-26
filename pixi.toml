@@ -44,6 +44,7 @@ lint = { features = ["lint"], no-default-feature = true }
 [feature.test.dependencies]
 pytest = ">=6"
 pytest-asyncio = "*"
+pytest-timeout = "*"
 pytest-cov = "*"
 pytest-rerunfailures = "*"
 pytest-xdist = "*"

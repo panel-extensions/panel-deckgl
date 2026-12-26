@@ -7,7 +7,7 @@ import pytest
 
 try:
     import pydeck
-except Exception:
+except ImportError:
     pydeck = None
 
 pydeck_available = pytest.mark.skipif(pydeck is None, reason="requires pydeck")
@@ -107,6 +107,84 @@ def test_pydeck_pane_deck(document, comm):
     assert pane._models == {}
 
 
+@pydeck_available
+@pytest.mark.parametrize("server", [False, True], ids=["comm", "held-server"])
+def test_pydeck_settings_do_not_carry_over(document, comm, monkeypatch, server):
+    """Deck settings belong to the current object, not the pane's defaults."""
+    monkeypatch.setattr(pydeck.settings, "configuration", '{"id": 1}')
+    pane = DeckGL(pydeck.Deck(tooltip={"text": "A"}, api_keys={"mapbox": "first"}))
+    if server:
+        pane.server_doc(document)
+        model = document.roots[0]
+    else:
+        model = pane.get_root(document, comm=comm)
+
+    for tooltip, key, configuration in [({"text": "B"}, "second", '{"id": 2}'), (False, None, "")]:
+        monkeypatch.setattr(pydeck.settings, "configuration", configuration)
+        layer = pydeck.Layer("ScatterplotLayer", data=[{"x": 1}])
+        deck = pydeck.Deck(layers=[layer], tooltip=tooltip)
+        deck.mapbox_key = key
+        if server:
+            document.hold()
+        pane.object = deck
+        if server:
+            document.unhold()
+
+        assert model.data.tooltips == tooltip
+        assert model.data.mapbox_api_key == (key or "")
+        assert model.data.configuration == configuration
+        assert len(model.data._data_sources) == 1
+        assert pane._data_sources == []
+        assert pane.tooltips is True
+        assert pane.mapbox_api_key is None
+        assert pane.configuration == ""
+
+
+@pydeck_available
+@pytest.mark.parametrize("tooltips", [False, {"points": {"text": "{name}"}}])
+def test_pydeck_pane_tooltips_override_deck_default(document, comm, tooltips):
+    pane = DeckGL(pydeck.Deck(), tooltips=tooltips)
+    model = pane.get_root(document, comm=comm)
+    assert model.data.tooltips == tooltips
+    pane.object = pydeck.Deck()
+    assert model.data.tooltips == tooltips
+
+
+@pydeck_available
+@pytest.mark.parametrize(
+    ("name", "override", "default", "expected"),
+    [
+        ("tooltips", False, True, {"text": "A"}),
+        ("configuration", '{"id": 2}', "", '{"id": 1}'),
+        ("mapbox_api_key", "second", None, "first"),
+        ("mapbox_api_key", "", None, "first"),
+    ],
+)
+@pytest.mark.parametrize("at_init", [True, False], ids=["constructor", "assignment"])
+def test_pydeck_pane_override(document, comm, monkeypatch, name, override, default, expected, at_init):
+    """Pane overrides survive a deck update until reset to the parameter default."""
+    monkeypatch.setattr(pydeck.settings, "configuration", '{"id": 1}')
+    deck = pydeck.Deck(tooltip={"text": "A"}, api_keys={"mapbox": "first"})
+    pane = DeckGL(deck, **({name: override} if at_init else {}))
+    model = pane.get_root(document, comm=comm)
+    if not at_init:
+        setattr(pane, name, override)
+    assert getattr(model.data, name) == override
+    pane.map_style = "blank"
+    assert getattr(model.data, name) == override
+    assert "mapboxKey" not in model.data._spec
+    setattr(pane, name, default)
+    assert getattr(model.data, name) == expected
+    assert getattr(pane, name) == default
+
+
+def test_deckgl_does_not_change_input_views(document, comm):
+    view = {"@@type": "MapView", "width": None, "height": None}
+    model = DeckGL({"views": [view]}).get_root(document, comm=comm)
+    assert model.data._spec["views"] == [{"@@type": "MapView"}]
+    assert view == {"@@type": "MapView", "width": None, "height": None}
+
+
 def test_duck_typed_pydeck_transform(document, comm):
     class FakeViewState:
         def __init__(self):
@@ -143,6 +221,19 @@ def test_duck_typed_pydeck_transform(document, comm):
         "zoom": 10,
     }
     assert transformed["data"]["views"] == [{"@@type": "MapView", "controller": True}]
+
+    pane.object = FakeDeck()
+    model = pane.get_root(document, comm=comm)
+    pane.tooltips = {"text": "Override"}
+    pane.tooltips = True
+    assert model.data.tooltips == {"text": "{name}"}
+
+
+def test_mapbox_api_key_cleared(document, comm):
+    pane = DeckGL({"layers": []}, mapbox_api_key="ABC")
+    model = pane.get_root(document, comm=comm)
+    pane.mapbox_api_key = None
+    assert model.data.mapbox_api_key == ""
 
 
 def test_deckgl_empty_constructor(document, comm):
@@ -339,7 +430,7 @@ def test_pydeck_type_string_can_be_serialized_issue_5790(document, comm):
 
     model = pane.get_root(document, comm=comm)
     serializer.serialize(model)
-    assert Serializer._encoders.pop(pydeck.types.String)
+    assert pydeck.types.String in Serializer._encoders
 
 
 @pytest.mark.parametrize(

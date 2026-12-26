@@ -2,6 +2,7 @@ import io
 import json
 
 import numpy as np
+import panel as pn
 import pytest
 
 pytest.importorskip("playwright")
@@ -318,7 +319,93 @@ def test_deckgl_on_click_picks_object(page):
     assert event.layer == "points"
     assert event.index == 0
     assert event.object["name"] == "Geneva Target"
-    assert pane.click_state.get("layer") == "points"
+    assert pane.click_state == {
+        "layer": "points", "index": 0, "coordinate": event.coordinate, "lngLat": event.coordinate,
+    }
+    assert not errors
+
+
+@pytest.mark.parametrize(
+    ("tooltips", "expected"),
+    [
+        ({"points": {"text": "{properties.label}: {name}, {name}"}}, "{name}: A$&B, A$&B"),
+        ({0: {"text": "City: {name}"}}, "City: A$&B"),
+        ({0: False}, None),
+        ({"points": {"text": "By id"}, 0: False}, "By id"),
+        ({"removed": {"text": "{name}"}}, None),
+        ({"points": {"style": {"color": "red"}}}, None),
+    ],
+    ids=["layer-id", "layer-index", "disabled-index", "id-before-index", "unmatched", "style-only"],
+)
+def test_deckgl_per_layer_tooltip_and_hover_state(page, tooltips, expected):
+    errors = _watch_errors(page)
+    point = {"p": [6.2, 46.03], "name": "A$&B", "properties": {"label": "{name}"}}
+    layer = dict(_SCATTER_SPEC["layers"][0], id="points", pickable=True, data=[point])
+    pane = DeckGL(dict(_SCATTER_SPEC, layers=[layer], mapStyle=None), tooltips=tooltips)
+    serve_component(page, pane)
+    _require_webgl2(page)
+    wait_until(lambda: _red_pixels(page).any(), page, timeout=15000)
+    page.locator(".deckgl").hover()
+    wait_until(lambda: pane.hover_state.get("layer") == "points", page)
+    assert pane.hover_state["index"] == 0
+    assert pane.hover_state["coordinate"] == pane.hover_state["lngLat"]
+    tooltip = page.locator(".deck-tooltip")
+    if expected is None:
+        expect(tooltip).to_be_hidden()
+    else:
+        expect(tooltip).to_have_text(expected)
+    assert not errors
+
+
+@pytest.mark.parametrize(("key", "hovered"), [(0, "0"), ("0", "points")], ids=["index", "layer-id"])
+def test_deckgl_tooltip_index_and_numeric_layer_id_are_distinct(page, key, hovered):
+    """Index 0 is the first layer, while '0' is the layer with that id."""
+    layer = _SCATTER_SPEC["layers"][0]
+    layers = [dict(layer, id=id, pickable=id == hovered) for id in ("points", "0")]
+    pane = DeckGL(dict(_SCATTER_SPEC, layers=layers, mapStyle=None), tooltips={key: {"text": "Tooltip"}})
+    serve_component(page, pane)
+    _require_webgl2(page)
+    wait_until(lambda: _red_pixels(page).any(), page, timeout=15000)
+    page.locator(".deckgl").hover()
+    wait_until(lambda: pane.hover_state.get("layer") == hovered, page)
+    expect(page.locator(".deck-tooltip")).to_be_hidden()
+
+
+@pytest.mark.parametrize("interleaved", [False, True])
+def test_deckgl_remove_releases_contexts_and_pending_hover(page, interleaved):
+    errors = _watch_errors(page)
+    page.add_init_script(_COUNT_CONTEXTS)
+    page.add_init_script("""
+      const schedule = window.setTimeout
+      const cancel = window.clearTimeout
+      window.hoverTimers = new Set()
+      window.setTimeout = (fn, delay, ...args) => {
+        const timer = schedule(fn, delay, ...args)
+        if (delay === 60013) window.hoverTimers.add(timer)
+        return timer
+      }
+      window.clearTimeout = (timer) => {
+        window.hoverTimers.delete(timer)
+        cancel(timer)
+      }
+    """)
+    pane = DeckGL(_SCATTER_SPEC, map_style="blank", throttle={"hover": 60013}, interleaved=interleaved)
+    remove = pn.widgets.Button(label="Remove")
+    layout = pn.Column(remove, pane)
+    remove.on_click(lambda _: layout.remove(pane))
+    serve_component(page, layout)
+    _require_webgl2(page)
+    wait_until(lambda: _red_pixels(page).any(), page, timeout=15000)
+    page.locator(".deckgl").evaluate("""el => {
+      window._webglContexts = window._webglContexts.filter(gl => el.contains(gl.canvas))
+    }""")
+    assert page.evaluate(_LIVE_CONTEXTS) == (1 if interleaved else 2)
+    page.locator(".deckgl").hover()
+    page.wait_for_function("() => window.hoverTimers.size > 0")
+    page.get_by_role("button", name="Remove").click()
+    expect(page.locator(".deckgl")).to_have_count(0)
+    assert page.evaluate(_LIVE_CONTEXTS) == 0
+    assert page.evaluate("() => window.hoverTimers.size") == 0
     assert not errors
 
 

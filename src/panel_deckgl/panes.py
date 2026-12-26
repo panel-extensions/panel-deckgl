@@ -10,7 +10,6 @@ import importlib.util
 import json
 import math
 import os
-import re
 import sys
 import typing as t
 from collections import defaultdict
@@ -24,19 +23,18 @@ import param
 from bokeh.core.serialization import Serializer
 from bokeh.embed.bundle import extension_dirs
 from bokeh.models import ColumnDataSource
-from bokeh.settings import settings as _settings
-from panel.config import config
 from panel.custom import JSComponent
 from panel.io.document import hold, unlocked
 from panel.io.notebook import push
-from panel.io.resources import EXTENSION_CDN, notebook_extension_url
+from panel.io.resources import get_resource_mode, notebook_extension_url
 from panel.io.state import set_curdoc, state
 from panel.models.esm import DataEvent, ESMEvent
 from panel.pane.base import Pane
-from panel.util import base_version, classproperty
+from panel.util import classproperty
 from panel.util.dataframe import is_dataframe, is_indexless, to_column_data
 
 from .__version import __version__
+from ._bundle import Assets, BundledComponent
 
 if t.TYPE_CHECKING:
     from bokeh.document import Document
@@ -50,25 +48,20 @@ LOADERS_VERSION = "4.5.5"
 BASE_PATH = Path(__file__).parent
 DIST_PATH = BASE_PATH / "dist"
 MODELS_PATH = BASE_PATH / "models"
-BUNDLE_FILE = "panel-deckgl.bundle.js"
 MAPLIBRE_CSS_FILE = "css/maplibre-gl.css"
 
-# The versions the release tags v<X.Y.Z>, v<X.Y.Z>a<N>, v<X.Y.Z>b<N> and
-# v<X.Y.Z>rc<N> build, each uploaded to its own CDN directory. Comparing
-# with base_version alone would accept untagged builds like 0.0.post1.dev7,
-# which it returns unchanged.
-RELEASE_VERSION_RE = re.compile(r"\d+\.\d+\.\d+(?:(?:a|b|rc)\d+)?")
-IS_RELEASE = bool(RELEASE_VERSION_RE.fullmatch(__version__))
+# 0.1.0 accepts a mirror prefix including the package name and trailing 'v'.
+_MIRROR = os.environ.get("PANEL_DECKGL_CDN_ROOT")
+ASSETS: Assets
+if _MIRROR:
+    class _MirrorAssets(Assets):
+        @property
+        def cdn(self) -> str:
+            return f"{_MIRROR}{self.version}"
 
-CDN_ROOT = os.environ.get("PANEL_DECKGL_CDN_ROOT", "https://cdn.holoviz.org/panel-deckgl/v")
-CDN_BASE = f"{CDN_ROOT}{base_version(__version__)}"
-CDN_DIST = f"{CDN_BASE}/{BUNDLE_FILE}"
-
-extension_dirs["panel-deckgl"] = DIST_PATH
-if IS_RELEASE:
-    # Development builds have no matching CDN directory, so Panel must not
-    # fall back to one when the Jupyter server extension is unavailable.
-    EXTENSION_CDN[DIST_PATH] = CDN_BASE
+    ASSETS = _MirrorAssets("panel-deckgl", DIST_PATH, __version__)
+else:
+    ASSETS = Assets("panel-deckgl", DIST_PATH, __version__)
 
 _STRETCH_WIDTH = ("stretch_width", "stretch_both", "scale_width", "scale_both")
 _STRETCH_HEIGHT = ("stretch_height", "stretch_both", "scale_height", "scale_both")
@@ -286,23 +279,9 @@ def _implicit_cwd_package(location: Path) -> bool:
     return implicit and not explicit
 
 
-def _resource_mode() -> str:
-    try:
-        from panel.io.resources import get_resource_mode
-    except ImportError:
-        from panel.io import resources
-
-        return resources.RESOURCE_MODE
-    return get_resource_mode()
-
-
 def _layer_module_url(ext_path: str, root: Path, doc: Document | None) -> str | None:
     if doc is not None and doc.session_context and doc.session_context.server_context:
         return (f"{state.rel_path}/" if state.rel_path else "./") + ext_path
-    try:
-        from panel.io.resources import notebook_extension_url
-    except ImportError:
-        return None
     if not _jupyter_serves_extension(ext_path, root):
         return None
     return notebook_extension_url(ext_path)
@@ -313,7 +292,7 @@ def _layer_module_spec(name: str, module: str | Path, doc: Document | None) -> d
     if path is None:
         return {"name": name, "url": os.fspath(module), "key": os.fspath(module)}
     url = None
-    if _resource_mode() != "inline" and (found := _extension_resource_path(path)):
+    if get_resource_mode() != "inline" and (found := _extension_resource_path(path)):
         url = _layer_module_url(*found, doc)
     if url is not None:
         version = hashlib.sha256(str(path.stat().st_mtime).encode("utf-8")).hexdigest()[:16]
@@ -502,7 +481,7 @@ def _normalize_bounds(
     )
 
 
-class DeckGL(JSComponent, Pane):
+class DeckGL(BundledComponent, JSComponent, Pane):
     """
     The `DeckGL` pane renders Deck.gl JSON specifications as well as
     PyDeck plots inside Panel.
@@ -514,22 +493,18 @@ class DeckGL(JSComponent, Pane):
     >>> DeckGL(some_deckgl_dict_or_pydeck_object, height=600)
     """
 
-    mapbox_api_key = param.String(default=None, doc="""
-        The MapBox API key if not supplied by a PyDeck object.""")
+    click_state = param.Dict(default={}, doc="""
+        Last click: coordinate, lngLat, index and, for a picked layer, its id in layer.""")
 
-    map_style = param.ClassSelector(default=None, class_=(str, dict), doc="""
-        Basemap style preset name (see `BASEMAPS`), MapLibre/Mapbox style URL,
-        or inline MapLibre style JSON dict. Overrides `mapStyle` in `object`.""")
+    configuration = param.String(default="", doc="""
+        JSON or JavaScript expression configuring the deck.gl JSONConverter.""")
+
+    hover_state = param.Dict(default={}, doc="""
+        Last hover: coordinate, lngLat, index and, for a picked layer, its id in layer.""")
 
     interleaved = param.Boolean(default=False, doc="""
         Render deck.gl layers inside the MapLibre GL WebGL context using
         MapboxOverlay so layers can interleave with basemap layers via `beforeId`.""")
-
-    tooltips = param.ClassSelector(default=True, class_=(bool, dict), doc="""
-        Whether to enable tooltips or a dict specifying tooltip formatting.""")
-
-    configuration = param.String(default="", doc="""
-        Custom configuration dictionary as a JSON/JS string.""")
 
     layer_modules = param.Dict(default={}, doc="""
         Extra layer modules for this pane, mapping a module name to a URL
@@ -537,20 +512,26 @@ class DeckGL(JSComponent, Pane):
         registered with `DeckGL.register_layer_module` and override
         registered modules of the same name.""")
 
-    click_state = param.Dict(default={}, doc="""
-        Contains the last click event on the DeckGL plot.""")
+    map_style = param.ClassSelector(default=None, class_=(str, dict), doc="""
+        Basemap style preset name (see `BASEMAPS`), MapLibre/Mapbox style URL,
+        or inline MapLibre style JSON dict. Overrides `mapStyle` in `object`.""")
 
-    hover_state = param.Dict(default={}, doc="""
-        The current hover state of the DeckGL plot.""")
+    mapbox_api_key = param.String(default=None, doc="""
+        Access token for mapbox:// styles. None uses the PyDeck object's
+        Mapbox key, if available. An empty string disables that fallback.""")
+
+    throttle = param.Dict(default={"view": 200, "hover": 200}, doc="""
+        Throttling timeout (in milliseconds) for view state and hover
+        events sent from the frontend.""")
+
+    tooltips = param.ClassSelector(default=True, class_=(bool, dict), doc="""
+        Use the PyDeck or default tooltip (True), disable it (False), or supply
+        a text or HTML template, optionally keyed by layer id or index.""")
 
     view_state = param.Dict(default={}, doc="""
         The current view state of the DeckGL plot. Assigning a dict with
         `longitude`, `latitude`, and optionally `zoom`, `pitch`, `bearing`
         moves the camera.""")
-
-    throttle = param.Dict(default={"view": 200, "hover": 200}, doc="""
-        Throttling timeout (in milliseconds) for view state and hover
-        events sent from the frontend.""")
 
     _spec = param.Dict(default={}, precedence=-1, doc="Top-level Deck.gl JSON specification.")
 
@@ -562,7 +543,9 @@ class DeckGL(JSComponent, Pane):
 
     _layer_modules = param.List(default=[], precedence=-1, doc="Layer modules the frontend loads.")
 
-    _bundle = DIST_PATH / BUNDLE_FILE
+    _assets = ASSETS
+
+    _bundle = ASSETS.bundle
 
     _esm = MODELS_PATH / "deckgl.js"
 
@@ -613,59 +596,14 @@ class DeckGL(JSComponent, Pane):
         if hover_handler is not None:
             self.on_hover(hover_handler)
 
-    @classmethod
-    def _esm_path(cls, compiled: bool | t.Literal["compiling"] = True) -> os.PathLike | None:
-        return super()._esm_path(compiled or True)
-
-    @classmethod
-    def _notebook_endpoint(cls) -> bool:
-        """
-        Whether notebook output loads the bundle from Panel's Jupyter server
-        extension rather than the CDN.
-        """
-        return not config.autoreload and notebook_extension_url("static/extensions/panel-deckgl/") is not None
-
-    @classmethod
-    def _bundle_from_cdn(cls, server: bool = False) -> bool:
-        """
-        Whether the bundle and the assets next to it load from the CDN
-        rather than from the server, the Jupyter server extension or inline.
-        """
-        if not IS_RELEASE or server or config.autoreload or cls._notebook_endpoint():
-            return False
-        resources = _settings.resources(default="server")
-        if resources == "cdn":
-            return True
-        return not (config.inline or resources == "inline")
+    @property
+    def _linked_properties(self) -> tuple[str, ...]:
+        # Deck-derived model values must not become overrides on the pane.
+        return ("click_state", "hover_state", "view_state")
 
     @classproperty
     def _stylesheets(cls) -> list[str]:
-        doc = state.curdoc
-        server = bool(doc and doc.session_context and doc.session_context.server_context)
-        if cls._bundle_from_cdn(server):
-            return [f"{CDN_BASE}/{MAPLIBRE_CSS_FILE}"]
-        return [str(DIST_PATH / MAPLIBRE_CSS_FILE)]
-
-    @classmethod
-    def _render_esm(cls, compiled: bool | t.Literal["compiling"] = True, server: bool = False):
-        esm_path = cls._esm_path(compiled=compiled)
-        if esm_path is None:
-            raise ValueError(f"{cls.__name__}._esm was found empty.")
-        esm_file = Path(esm_path)
-        if compiled != "compiling" and cls._bundle_from_cdn(server):
-            return CDN_DIST
-        if compiled != "compiling" and server:
-            esm = ("" if state.rel_path else "./") + cls._component_resource_path(esm_file, compiled)
-            if config.autoreload:
-                esm_hash = hashlib.sha256(str(esm_file.stat().st_mtime).encode("utf-8")).hexdigest()
-            else:
-                esm_hash = hashlib.md5(__version__.encode("utf-8")).hexdigest()
-            return f"{esm}?{esm_hash}"
-        return esm_file.read_text(encoding="utf-8")
-
-    @classproperty
-    def _bundle_path(cls) -> os.PathLike | None:
-        return cls._bundle
+        return [cls._assets.url(MAPLIBRE_CSS_FILE)]
 
     @classmethod
     def register_layer_module(
@@ -875,27 +813,39 @@ class DeckGL(JSComponent, Pane):
         Serializer._encoders[Function] = pydeck_function_encoder
         cls._pydeck_encoders_are_added = True
 
+    @staticmethod
+    def _apply_pydeck_defaults(obj: t.Any, props: dict[str, t.Any]) -> None:
+        widget = getattr(obj, "deck_widget", None)
+        if props.get("tooltips") is True:
+            props["tooltips"] = widget.tooltip if widget is not None else getattr(obj, "_tooltip", True)
+        if props.get("configuration") == "":
+            if widget is not None:
+                props["configuration"] = widget.configuration or ""
+            else:
+                import pydeck as pdk
+
+                props["configuration"] = pdk.settings.configuration or ""
+        if "mapbox_api_key" in props and props["mapbox_api_key"] is None:
+            props["mapbox_api_key"] = getattr(obj, "mapbox_key", None) or ""
+
+    def _process_param_change(self, params: dict[str, t.Any]) -> dict[str, t.Any]:
+        props = super()._process_param_change(params)
+        if self.object is not None and not isinstance(self.object, (str, dict)):
+            self._apply_pydeck_defaults(self.object, props)
+        elif "mapbox_api_key" in props:
+            props["mapbox_api_key"] = props["mapbox_api_key"] or ""
+        return props
+
     def _transform_deck_object(self, obj: t.Any):
         data = dict(obj.__dict__)
-        mapbox_api_key = data.pop("mapbox_key", "") or self.mapbox_api_key
-        deck_widget = data.pop("deck_widget", None)
-
-        if isinstance(self.tooltips, dict) or deck_widget is None:
-            if "_tooltip" in data:
-                tooltip = data["_tooltip"]
-            else:
-                tooltip = self.tooltips
-        else:
-            tooltip = deck_widget.tooltip
-
-        if self.configuration:
-            configuration = self.configuration
-        elif deck_widget:
-            configuration = deck_widget.configuration or ""
-        else:
-            import pydeck as pdk
-
-            configuration = pdk.settings.configuration or ""
+        data.pop("deck_widget", None)
+        data.pop("mapbox_key", None)
+        settings = {
+            "tooltips": self.tooltips,
+            "configuration": self.configuration,
+            "mapbox_api_key": self.mapbox_api_key,
+        }
+        self._apply_pydeck_defaults(obj, settings)
 
         data = {k: v for k, v in recurse_data(data).items() if v is not None}
 
@@ -906,7 +856,7 @@ class DeckGL(JSComponent, Pane):
 
         self._add_pydeck_encoders()
 
-        return data, tooltip, configuration, mapbox_api_key
+        return data, settings["tooltips"], settings["configuration"], settings["mapbox_api_key"]
 
     def _transform_object(self, obj: t.Any) -> dict[str, t.Any]:
         if obj is None:
@@ -920,6 +870,8 @@ class DeckGL(JSComponent, Pane):
             else:
                 data = dict(obj)
                 data["layers"] = [dict(layer) for layer in data.get("layers", [])]
+                if "views" in data:
+                    data["views"] = [dict(view) for view in data["views"]]
             mapbox_api_key = self.mapbox_api_key
             tooltip = self.tooltips
             configuration = self.configuration
@@ -944,30 +896,30 @@ class DeckGL(JSComponent, Pane):
             "mapbox_api_key": mapbox_api_key or "",
         }
 
-    def _get_properties(self, doc: Document | None) -> dict[str, t.Any]:
-        props = super()._get_properties(doc)
-        if props.get("esm") == CDN_DIST:
-            # Panel only loads a bundle by URL in server sessions and from the
-            # Jupyter server extension, a bundle on the CDN has to opt in.
-            props.update(bundle="url", css_bundle=None, importmap={})
+    def _deck_properties(self, doc: Document | None, sources: list[ColumnDataSource]) -> dict[str, t.Any]:
         transformed = self._transform_object(self.object)
         spec = transformed.pop("data")
-        sources: list[ColumnDataSource] = []
         self._update_sources(spec, sources)
         layers = spec.pop("layers", [])
         initial_view_state = spec.pop("initialViewState", {})
-        if not initial_view_state and self.view_state:
-            initial_view_state = dict(self.view_state)
 
-        data_model = props["data"]
-        data_model._spec = spec
-        data_model._layers = layers
-        data_model._initial_view_state = initial_view_state
-        data_model._data_sources = sources
-        data_model._layer_modules = self._resolve_layer_modules(spec, layers, doc)
-        data_model.tooltips = transformed["tooltip"]
-        data_model.configuration = transformed["configuration"]
-        data_model.mapbox_api_key = transformed["mapbox_api_key"]
+        return {
+            "_spec": spec,
+            "_layers": layers,
+            "_initial_view_state": initial_view_state,
+            "_data_sources": sources,
+            "_layer_modules": self._resolve_layer_modules(spec, layers, doc),
+            "tooltips": transformed["tooltip"],
+            "configuration": transformed["configuration"],
+            "mapbox_api_key": transformed["mapbox_api_key"],
+        }
+
+    def _get_properties(self, doc: Document | None) -> dict[str, t.Any]:
+        props = super()._get_properties(doc)
+        data = self._deck_properties(doc, [])
+        if not data["_initial_view_state"] and self.view_state:
+            data["_initial_view_state"] = dict(self.view_state)
+        props["data"].update(**data)
 
         sizing_mode = props.get("sizing_mode") or self.sizing_mode
         if props.get("width") is None and sizing_mode not in _STRETCH_WIDTH:
@@ -979,25 +931,9 @@ class DeckGL(JSComponent, Pane):
     def _update(self, ref: str | None = None, model: Model | None = None) -> None:
         if model is None:
             return
-        transformed = self._transform_object(self.object)
-        spec = transformed.pop("data")
-        data_model = model.data  # type: ignore[attr-defined]
-        sources = list(data_model._data_sources)
-        self._update_sources(spec, sources)
-        layers = spec.pop("layers", [])
-        initial_view_state = spec.pop("initialViewState", {})
-
-        updates = {
-            "_spec": spec,
-            "_layers": layers,
-            "_initial_view_state": initial_view_state,
-            "_data_sources": sources,
-            "_layer_modules": self._resolve_layer_modules(spec, layers, model.document),
-            "tooltips": transformed["tooltip"],
-            "configuration": transformed["configuration"],
-            "mapbox_api_key": transformed["mapbox_api_key"],
-        }
         doc = model.document
+        data_model = model.data  # type: ignore[attr-defined]
+        updates = self._deck_properties(doc, list(data_model._data_sources))
         if doc is not None:
             with hold(doc):
                 data_model.update(**updates)
@@ -1098,28 +1034,24 @@ class DeckGL(JSComponent, Pane):
         if not isinstance(data, dict):
             return
         msg_type = data.get("type")
+        event_type: type[DeckGLClickEvent] | type[DeckGLHoverEvent]
+        callbacks: Sequence[t.Any]
         if msg_type == "click":
-            event = DeckGLClickEvent(
-                coordinate=data.get("coordinate"),
-                index=data.get("index", -1),
-                layer=data.get("layer"),
-                x=data.get("x"),
-                y=data.get("y"),
-                object=data.get("object"),
-            )
-            for click_cb in list(self._on_click_callbacks):
-                state.execute(partial(click_cb, event), schedule=False)
+            event_type, callbacks = DeckGLClickEvent, self._on_click_callbacks
         elif msg_type == "hover":
-            hover_event = DeckGLHoverEvent(
-                coordinate=data.get("coordinate"),
-                index=data.get("index", -1),
-                layer=data.get("layer"),
-                x=data.get("x"),
-                y=data.get("y"),
-                object=data.get("object"),
-            )
-            for hover_cb in list(self._on_hover_callbacks):
-                state.execute(partial(hover_cb, hover_event), schedule=False)
+            event_type, callbacks = DeckGLHoverEvent, self._on_hover_callbacks
+        else:
+            return
+        event = event_type(
+            coordinate=data.get("coordinate"),
+            index=data.get("index", -1),
+            layer=data.get("layer"),
+            x=data.get("x"),
+            y=data.get("y"),
+            object=data.get("object"),
+        )
+        for callback in list(callbacks):
+            state.execute(partial(callback, event), schedule=False)
 
     def on_click(self, callback: Callable[[DeckGLClickEvent], None]) -> None:
         """
