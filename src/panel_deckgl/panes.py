@@ -516,7 +516,8 @@ class DeckGL(BundledComponent, JSComponent, Pane):
         or inline MapLibre style JSON dict. Overrides `mapStyle` in `object`.""")
 
     mapbox_api_key = param.String(default=None, doc="""
-        Access token for mapbox:// styles if the PyDeck object has no Mapbox key.""")
+        Access token for mapbox:// styles. None uses the PyDeck object's
+        Mapbox key, if available. An empty string disables that fallback.""")
 
     throttle = param.Dict(default={"view": 200, "hover": 200}, doc="""
         Throttling timeout (in milliseconds) for view state and hover
@@ -835,10 +836,11 @@ class DeckGL(BundledComponent, JSComponent, Pane):
     def _transform_deck_object(self, obj: t.Any):
         data = dict(obj.__dict__)
         data.pop("deck_widget", None)
+        data.pop("mapbox_key", None)
         settings = {
             "tooltips": self.tooltips,
             "configuration": self.configuration,
-            "mapbox_api_key": data.pop("mapbox_key", None) or self.mapbox_api_key,
+            "mapbox_api_key": self.mapbox_api_key,
         }
         self._apply_pydeck_defaults(obj, settings)
 

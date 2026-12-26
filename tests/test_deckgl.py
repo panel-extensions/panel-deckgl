@@ -157,14 +157,22 @@ def test_pydeck_pane_tooltips_override_deck_default(document, comm, tooltips):
         ("tooltips", False, True, {"text": "A"}),
         ("configuration", '{"id": 2}', "", '{"id": 1}'),
         ("mapbox_api_key", "second", None, "first"),
+        ("mapbox_api_key", "", None, "first"),
     ],
 )
-def test_reset_pane_setting_restores_pydeck_value(document, comm, monkeypatch, name, override, default, expected):
+@pytest.mark.parametrize("at_init", [True, False], ids=["constructor", "assignment"])
+def test_pydeck_pane_override(document, comm, monkeypatch, name, override, default, expected, at_init):
+    """Pane overrides survive a deck update until reset to the parameter default."""
     monkeypatch.setattr(pydeck.settings, "configuration", '{"id": 1}')
-    pane = DeckGL(pydeck.Deck(tooltip={"text": "A"}, api_keys={"mapbox": "first"}))
+    deck = pydeck.Deck(tooltip={"text": "A"}, api_keys={"mapbox": "first"})
+    pane = DeckGL(deck, **({name: override} if at_init else {}))
     model = pane.get_root(document, comm=comm)
-    setattr(pane, name, override)
+    if not at_init:
+        setattr(pane, name, override)
     assert getattr(model.data, name) == override
+    pane.map_style = "blank"
+    assert getattr(model.data, name) == override
+    assert "mapboxKey" not in model.data._spec
     setattr(pane, name, default)
     assert getattr(model.data, name) == expected
     assert getattr(pane, name) == default

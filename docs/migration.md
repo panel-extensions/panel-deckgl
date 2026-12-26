@@ -23,6 +23,7 @@ With `tooltips=True` (the default), a PyDeck object supplies its own tooltip. Us
 ## Basemap Changes
 
 - Any MapLibre-compatible style URL or inline MapLibre style JSON `dict` is now rendered with the bundled MapLibre GL 5 engine, not only URLs containing `"carto"`.
+- An explicit `mapbox_api_key` on the pane overrides the PyDeck key, even after a style change. Set it to `None` to use the deck's key or `""` to ignore it.
 - Mapbox GL JS is no longer loaded unconditionally on page load. It is fetched lazily from Mapbox's CDN only when `mapStyle` starts with `mapbox://`.
 - Built-in basemap presets are available via `BASEMAPS` and the `map_style` parameter (for example `DeckGL(spec, map_style="carto-positron")`).
 
