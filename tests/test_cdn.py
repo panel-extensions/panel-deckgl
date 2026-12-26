@@ -201,9 +201,14 @@ module = types.ModuleType("panel_deckgl.__version")
 module.__version__ = "0.1.0"
 sys.modules[module.__name__] = module
 from panel.io.resources import EXTENSION_CDN
-from panel_deckgl.panes import ASSETS
+from pyviz_comms import Comm
+from panel_deckgl.panes import ASSETS, DeckGL
 assert ASSETS.cdn == "https://mirror.example.com/panel-deckgl/v0.1.0"
 assert EXTENSION_CDN[ASSETS.dist] == ASSETS.cdn
+model = DeckGL().get_root(comm=Comm())
+assert model.bundle == "url"
+assert model.esm == f"{ASSETS.cdn}/panel-deckgl.bundle.js"
+assert f"{ASSETS.cdn}/css/maplibre-gl.css" in [getattr(s, "url", s) for s in model.stylesheets]
 """
     env = {**os.environ, "PANEL_DECKGL_CDN_ROOT": "https://mirror.example.com/panel-deckgl/v"}
     subprocess.run([sys.executable, "-c", code], env=env, check=True)
